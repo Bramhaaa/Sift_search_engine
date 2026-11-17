@@ -1,0 +1,17 @@
+server:
+  port: 8080
+
+sift:
+  data-dir: ./data/shard-0
+  security:
+    bearer-token: "sift-secret-token"
+
+spring:
+  application:
+    name: sift-node
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info,metrics

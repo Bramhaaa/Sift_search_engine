@@ -19,23 +19,37 @@ public final class PhraseQuery implements Query {
 
     private final String field;
     private final List<String> terms;
+    private final List<Integer> positions;
     private final double boost;
 
     public PhraseQuery(List<String> terms) {
-        this(null, terms, 1.0);
+        this(null, terms, null, 1.0);
     }
 
     public PhraseQuery(String field, List<String> terms) {
-        this(field, terms, 1.0);
+        this(field, terms, null, 1.0);
     }
 
     public PhraseQuery(String field, List<String> terms, double boost) {
+        this(field, terms, null, boost);
+    }
+
+    public PhraseQuery(String field, List<String> terms, List<Integer> positions, double boost) {
         this.field = field;
         Objects.requireNonNull(terms, "terms must not be null");
         if (terms.isEmpty()) {
             throw new IllegalArgumentException("Phrase must contain at least one term");
         }
         this.terms = List.copyOf(terms);
+        if (positions != null && positions.size() == terms.size()) {
+            this.positions = List.copyOf(positions);
+        } else {
+            List<Integer> defaultPos = new ArrayList<>(terms.size());
+            for (int i = 0; i < terms.size(); i++) {
+                defaultPos.add(i);
+            }
+            this.positions = List.copyOf(defaultPos);
+        }
         this.boost = boost;
     }
 
@@ -45,6 +59,14 @@ public final class PhraseQuery implements Query {
 
     public List<String> terms() {
         return terms;
+    }
+
+    public List<Integer> positions() {
+        return positions;
+    }
+
+    public double boost() {
+        return boost;
     }
 
     @Override
@@ -122,7 +144,7 @@ public final class PhraseQuery implements Query {
             for (int startPos : initialPositions) {
                 boolean matches = true;
                 for (int termIdx = 1; termIdx < terms.size(); termIdx++) {
-                    int expectedPos = startPos + termIdx;
+                    int expectedPos = startPos + (positions.get(termIdx) - positions.get(0));
                     Set<Integer> posSet = termPosLookups.get(termIdx).get(docId);
                     if (posSet == null || !posSet.contains(expectedPos)) {
                         matches = false;

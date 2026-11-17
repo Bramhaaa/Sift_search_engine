@@ -230,12 +230,19 @@ public final class QueryParser {
             Query first = parseAnd();
             addClause(clauses, first, BooleanClause.Occur.SHOULD);
 
-            while (match(TokenType.OR)) {
-                if (!hasMoreTokens() || peek().type == TokenType.RPAREN) {
-                    throw new QueryParseException("Premature end of query after OR", peek().startOffset);
+            while (true) {
+                if (match(TokenType.OR)) {
+                    if (!hasMoreTokens() || peek().type == TokenType.RPAREN) {
+                        throw new QueryParseException("Premature end of query after OR", peek().startOffset);
+                    }
+                    Query next = parseAnd();
+                    addClause(clauses, next, BooleanClause.Occur.SHOULD);
+                } else if (defaultOperator == Operator.OR && isNextImplicitClause()) {
+                    Query next = parseAnd();
+                    addClause(clauses, next, BooleanClause.Occur.SHOULD);
+                } else {
+                    break;
                 }
-                Query next = parseAnd();
-                addClause(clauses, next, BooleanClause.Occur.SHOULD);
             }
 
             if (clauses.size() == 1 && clauses.getFirst().occur() == BooleanClause.Occur.SHOULD) {
@@ -357,7 +364,8 @@ public final class QueryParser {
                 throw new QueryParseException("Phrase contains no searchable terms: \"" + phraseText + "\"", offset);
             }
             List<String> termTexts = analyzed.stream().map(Token::text).toList();
-            return new PhraseQuery(field, termTexts);
+            List<Integer> termPositions = analyzed.stream().map(Token::position).toList();
+            return new PhraseQuery(field, termTexts, termPositions, 1.0);
         }
     }
 }
