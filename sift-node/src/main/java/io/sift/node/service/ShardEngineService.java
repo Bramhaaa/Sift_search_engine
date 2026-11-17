@@ -1,13 +1,16 @@
 package io.sift.node.service;
 
 import io.sift.engine.DiskShardEngine;
+import io.sift.engine.Hit;
 import io.sift.engine.SearchResult;
+import io.sift.highlight.SnippetGenerator;
 import io.sift.model.Document;
 import io.sift.model.Field;
-import io.sift.node.dto.BulkIndexRequest;
-import io.sift.node.dto.BulkIndexResponse;
-import io.sift.node.dto.DocumentDto;
 import io.sift.node.dto.StatsResponse;
+import io.sift.rpc.ShardRpc;
+import io.sift.rpc.dto.BulkIndexRequest;
+import io.sift.rpc.dto.BulkIndexResponse;
+import io.sift.rpc.dto.DocumentDto;
 import io.sift.storage.fs.StandardFileSystem;
 import io.sift.storage.segment.SegmentMetadata;
 import jakarta.annotation.PreDestroy;
@@ -70,6 +73,56 @@ public class ShardEngineService {
 
     public SearchResult search(String query, int offset, int limit) throws IOException {
         return engine.search(query, offset, limit);
+    }
+
+    public ShardRpc.QueryResponse queryInternal(int shardId, ShardRpc.QueryRequest request) throws IOException {
+        long start = System.nanoTime();
+        SearchResult res = engine.search(request.queryString(), 0, request.topK());
+        List<ShardRpc.DocScore> scores = res.hits().stream()
+            .map(h -> new ShardRpc.DocScore(h.id(), h.score()))
+            .toList();
+        long tookMs = (System.nanoTime() - start) / 1_000_000;
+        return new ShardRpc.QueryResponse(shardId, scores, res.totalHits(), tookMs);
+    }
+
+    public ShardRpc.FetchResponse fetchInternal(ShardRpc.FetchRequest request) throws IOException {
+        List<ShardRpc.FetchedDoc> fetched = new ArrayList<>();
+        SnippetGenerator snippetGen = new SnippetGenerator(new io.sift.analysis.StandardAnalyzer());
+
+        for (String id : request.documentIds()) {
+            // Search or get document
+            SearchResult res = engine.search("id:" + id, 0, 1);
+            if (!res.hits().isEmpty()) {
+                Hit hit = res.hits().getFirst();
+                fetched.add(new ShardRpc.FetchedDoc(hit.id(), hit.title(), hit.snippet()));
+            } else {
+                fetched.add(new ShardRpc.FetchedDoc(id, "", ""));
+            }
+        }
+        return new ShardRpc.FetchResponse(fetched);
+    }
+
+    public long epoch() {
+        return engine.epoch();
+    }
+
+    public void updateEpoch(long epoch) {
+        engine.updateEpoch(epoch);
+    }
+
+    public void validateEpoch(long epoch) {
+        engine.validateEpoch(epoch);
+    }
+
+    public long applyReplication(int shardId, ShardRpc.ReplicationBatch batch) throws IOException {
+        validateEpoch(batch.epoch());
+        List<Document> docs = new ArrayList<>();
+        if (batch.puts() != null) {
+            for (DocumentDto dto : batch.puts()) {
+                docs.add(toDocument(dto));
+            }
+        }
+        return engine.applyReplicationBatch(batch.epoch(), docs, batch.deletes());
     }
 
     public void refresh() throws IOException {

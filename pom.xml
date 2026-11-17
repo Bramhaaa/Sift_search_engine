@@ -13,6 +13,8 @@
     <modules>
         <module>sift-core</module>
         <module>sift-node</module>
+        <module>sift-broker</module>
+        <module>sift-benchmarks</module>
     </modules>
 
     <properties>
@@ -21,6 +23,7 @@
         <maven.compiler.release>21</maven.compiler.release>
         <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
         <spring.boot.version>3.3.4</spring.boot.version>
+        <lucene.version>9.11.1</lucene.version>
         <junit.jupiter.version>5.10.2</junit.jupiter.version>
         <assertj.version>3.25.3</assertj.version>
     </properties>

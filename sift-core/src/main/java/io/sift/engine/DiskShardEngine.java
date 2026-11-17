@@ -71,6 +71,7 @@ public final class DiskShardEngine implements Closeable {
     private final Set<String> deletedExternalIds = ConcurrentHashMap.newKeySet();
 
     private final AtomicLong nextSegmentNum = new AtomicLong(0);
+    private final AtomicLong currentEpoch = new AtomicLong(1);
     private final Object writeLock = new Object();
 
     public DiskShardEngine(Path shardDir, FileSystem fs) throws IOException {
@@ -149,6 +150,49 @@ public final class DiskShardEngine implements Closeable {
             long seqNo = walWriter.append(record);
             deletedExternalIds.add(externalId);
             return seqNo;
+        }
+    }
+
+    public long epoch() {
+        return currentEpoch.get();
+    }
+
+    public void updateEpoch(long newEpoch) {
+        currentEpoch.updateAndGet(curr -> Math.max(curr, newEpoch));
+    }
+
+    public void validateEpoch(long requestEpoch) {
+        if (requestEpoch > 0) {
+            long curr = currentEpoch.get();
+            if (requestEpoch < curr) {
+                throw new EpochFencedException(curr, requestEpoch);
+            } else if (requestEpoch > curr) {
+                currentEpoch.set(requestEpoch);
+            }
+        }
+    }
+
+    public long applyReplicationBatch(long batchEpoch, List<Document> puts, List<String> deletes) throws IOException {
+        validateEpoch(batchEpoch);
+        synchronized (writeLock) {
+            long lastSeq = walWriter.nextSeqNo();
+            if (puts != null) {
+                for (Document doc : puts) {
+                    WALRecord record = WALRecord.put(0L, doc);
+                    lastSeq = walWriter.append(record);
+                    writeBuffer.add(doc);
+                    memIndex.addDocument(doc);
+                    deletedExternalIds.remove(doc.id());
+                }
+            }
+            if (deletes != null) {
+                for (String extId : deletes) {
+                    WALRecord record = WALRecord.delete(0L, extId);
+                    lastSeq = walWriter.append(record);
+                    deletedExternalIds.add(extId);
+                }
+            }
+            return lastSeq;
         }
     }
 

@@ -1,0 +1,18 @@
+server:
+  port: 8080
+
+sift:
+  cluster:
+    shard-count: 4
+  security:
+    bearer-token: "sift-secret-token"
+
+spring:
+  application:
+    name: sift-broker
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info,metrics

@@ -1,7 +1,7 @@
 package io.sift.node;
 
-import io.sift.node.dto.BulkIndexRequest;
-import io.sift.node.dto.DocumentDto;
+import io.sift.rpc.dto.BulkIndexRequest;
+import io.sift.rpc.dto.DocumentDto;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;

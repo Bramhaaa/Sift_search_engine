@@ -1,4 +1,4 @@
-package io.sift.node.dto;
+package io.sift.rpc.dto;
 
 public record ErrorResponse(
     String code,

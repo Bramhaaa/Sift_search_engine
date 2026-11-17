@@ -1,13 +1,14 @@
 package io.sift.node.controller;
 
 import io.sift.engine.SearchResult;
-import io.sift.node.dto.BulkIndexRequest;
-import io.sift.node.dto.BulkIndexResponse;
-import io.sift.node.dto.DocumentDto;
-import io.sift.node.dto.ErrorResponse;
 import io.sift.node.dto.StatsResponse;
 import io.sift.node.service.ShardEngineService;
 import io.sift.query.QueryParseException;
+import io.sift.rpc.ShardRpc;
+import io.sift.rpc.dto.BulkIndexRequest;
+import io.sift.rpc.dto.BulkIndexResponse;
+import io.sift.rpc.dto.DocumentDto;
+import io.sift.rpc.dto.ErrorResponse;
 import jakarta.servlet.http.HttpServletRequest;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.http.HttpStatus;
@@ -65,9 +66,13 @@ public class SearchApiController {
     public ResponseEntity<Map<String, Object>> putDocument(
         @PathVariable("id") String id,
         @RequestBody DocumentDto dto,
-        @RequestHeader(value = "Authorization", required = false) String authHeader
+        @RequestHeader(value = "Authorization", required = false) String authHeader,
+        @RequestHeader(value = "X-Sift-Epoch", required = false) Long epochHeader
     ) throws IOException {
         validateAuth(authHeader);
+        if (epochHeader != null) {
+            service.validateEpoch(epochHeader);
+        }
         DocumentDto finalDto = new DocumentDto(id, dto.title(), dto.body(), dto.fields());
         long seq = service.indexDocument(finalDto);
         return ResponseEntity.ok(Map.of("id", id, "status", "INDEXED", "sequenceNumber", seq));
@@ -76,9 +81,13 @@ public class SearchApiController {
     @PostMapping("/index/bulk")
     public ResponseEntity<BulkIndexResponse> bulkIndex(
         @RequestBody BulkIndexRequest request,
-        @RequestHeader(value = "Authorization", required = false) String authHeader
+        @RequestHeader(value = "Authorization", required = false) String authHeader,
+        @RequestHeader(value = "X-Sift-Epoch", required = false) Long epochHeader
     ) {
         validateAuth(authHeader);
+        if (epochHeader != null) {
+            service.validateEpoch(epochHeader);
+        }
         BulkIndexResponse response = service.bulkIndex(request);
         return ResponseEntity.ok(response);
     }
@@ -86,9 +95,13 @@ public class SearchApiController {
     @DeleteMapping("/documents/{id}")
     public ResponseEntity<Map<String, Object>> deleteDocument(
         @PathVariable("id") String id,
-        @RequestHeader(value = "Authorization", required = false) String authHeader
+        @RequestHeader(value = "Authorization", required = false) String authHeader,
+        @RequestHeader(value = "X-Sift-Epoch", required = false) Long epochHeader
     ) throws IOException {
         validateAuth(authHeader);
+        if (epochHeader != null) {
+            service.validateEpoch(epochHeader);
+        }
         long seq = service.deleteDocument(id);
         return ResponseEntity.ok(Map.of("id", id, "status", "DELETED", "sequenceNumber", seq));
     }
@@ -118,6 +131,59 @@ public class SearchApiController {
     }
 
     // -------------------------------------------------------------
+    // Internal RPC Endpoints (Broker to Shard)
+    // -------------------------------------------------------------
+
+    @PostMapping("/internal/shards/{shardId}/query")
+    public ResponseEntity<ShardRpc.QueryResponse> internalQuery(
+        @PathVariable("shardId") int shardId,
+        @RequestBody ShardRpc.QueryRequest request
+    ) throws IOException {
+        ShardRpc.QueryResponse response = service.queryInternal(shardId, request);
+        return ResponseEntity.ok(response);
+    }
+
+    @PostMapping("/internal/shards/{shardId}/fetch")
+    public ResponseEntity<ShardRpc.FetchResponse> internalFetch(
+        @PathVariable("shardId") int shardId,
+        @RequestBody ShardRpc.FetchRequest request
+    ) throws IOException {
+        ShardRpc.FetchResponse response = service.fetchInternal(request);
+        return ResponseEntity.ok(response);
+    }
+
+    @PostMapping("/internal/shards/{shardId}/replicate")
+    public ResponseEntity<Map<String, Object>> internalReplicate(
+        @PathVariable("shardId") int shardId,
+        @RequestBody ShardRpc.ReplicationBatch batch
+    ) throws IOException {
+        long seq = service.applyReplication(shardId, batch);
+        return ResponseEntity.ok(Map.of(
+            "status", "APPLIED",
+            "shardId", shardId,
+            "epoch", batch.epoch(),
+            "lastSequenceNumber", seq
+        ));
+    }
+
+    @GetMapping("/internal/shards/{shardId}/epoch")
+    public ResponseEntity<Map<String, Object>> getEpoch(@PathVariable("shardId") int shardId) {
+        return ResponseEntity.ok(Map.of("shardId", shardId, "epoch", service.epoch()));
+    }
+
+    @PostMapping("/internal/shards/{shardId}/epoch")
+    public ResponseEntity<Map<String, Object>> updateEpoch(
+        @PathVariable("shardId") int shardId,
+        @RequestBody Map<String, Long> payload
+    ) {
+        Long newEpoch = payload.get("epoch");
+        if (newEpoch != null) {
+            service.updateEpoch(newEpoch);
+        }
+        return ResponseEntity.ok(Map.of("shardId", shardId, "epoch", service.epoch()));
+    }
+
+    // -------------------------------------------------------------
     // Security & Exceptions
     // -------------------------------------------------------------
 
@@ -129,6 +195,13 @@ public class SearchApiController {
         if (authHeader == null || !authHeader.equals(expected)) {
             throw new SecurityException("Invalid or missing Bearer token (FR-API-4)");
         }
+    }
+
+    @ExceptionHandler(io.sift.engine.EpochFencedException.class)
+    public ResponseEntity<ErrorResponse> handleEpochFenced(io.sift.engine.EpochFencedException e, HttpServletRequest request) {
+        String reqId = UUID.randomUUID().toString();
+        return ResponseEntity.status(HttpStatus.CONFLICT)
+            .body(new ErrorResponse("EPOCH_FENCED", e.getMessage(), reqId));
     }
 
     @ExceptionHandler(QueryParseException.class)
