@@ -1,0 +1,10 @@
+# Core Engine Ownership
+# Modules marked @human-owned are hand-written, readable, dependency-free Java 21
+# designed to be explained line-by-line in technical interviews.
+
+sift-core/src/main/java/io/sift/analysis/  @human-owned
+sift-core/src/main/java/io/sift/index/     @human-owned
+sift-core/src/main/java/io/sift/storage/   @human-owned
+sift-core/src/main/java/io/sift/rank/      @human-owned
+sift-core/src/main/java/io/sift/query/     @human-owned
+sift-core/src/main/java/io/sift/engine/    @human-owned
