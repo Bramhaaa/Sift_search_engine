@@ -12,8 +12,10 @@ import io.sift.query.Query;
 import io.sift.query.QueryParser;
 import io.sift.query.TermQuery;
 import io.sift.rank.BM25Scorer;
+import io.sift.rank.BlockMaxWandScorer;
 import io.sift.rank.CollectionStats;
 import io.sift.rank.GlobalCollectionStats;
+import io.sift.rank.ScoringMode;
 import io.sift.rank.TopKCollector;
 import io.sift.storage.fs.FileSystem;
 import io.sift.storage.manifest.Manifest;
@@ -590,23 +592,46 @@ public final class DiskShardEngine implements Closeable {
         }
     }
 
+    public record QueryProfile(
+        String scoringPath,
+        int segmentsTouched,
+        long postingsVisited,
+        long blocksSkipped,
+        boolean pruned
+    ) {}
+
+    private volatile QueryProfile lastQueryProfile = new QueryProfile("exhaustive", 0, 0L, 0L, false);
+
+    public QueryProfile lastQueryProfile() {
+        return lastQueryProfile;
+    }
+
     public SearchResult search(String queryString, int offset, int limit) throws IOException {
-        return search(queryString, offset, limit, null);
+        return search(queryString, offset, limit, null, ScoringMode.AUTO);
     }
 
     public SearchResult search(String queryString, int offset, int limit, CollectionStats overrideStats) throws IOException {
+        return search(queryString, offset, limit, overrideStats, ScoringMode.AUTO);
+    }
+
+    public SearchResult search(String queryString, int offset, int limit, CollectionStats overrideStats, ScoringMode scoringMode) throws IOException {
         Query query = queryParser.parse(queryString);
-        return search(query, offset, limit, overrideStats);
+        return search(query, offset, limit, overrideStats, scoringMode);
     }
 
     public SearchResult search(Query query, int offset, int limit) throws IOException {
-        return search(query, offset, limit, null);
+        return search(query, offset, limit, null, ScoringMode.AUTO);
     }
 
     public SearchResult search(Query query, int offset, int limit, CollectionStats overrideStats) throws IOException {
+        return search(query, offset, limit, overrideStats, ScoringMode.AUTO);
+    }
+
+    public SearchResult search(Query query, int offset, int limit, CollectionStats overrideStats, ScoringMode scoringMode) throws IOException {
         long startTime = System.nanoTime();
         int targetK = offset + limit;
         TopKCollector collector = new TopKCollector(targetK);
+        ScoringMode mode = scoringMode != null ? scoringMode : ScoringMode.AUTO;
 
         // Snapshot of current readers + their immutable LiveDocs + memIndex
         List<SegmentSnapshot> snapshots;
@@ -626,7 +651,7 @@ public final class DiskShardEngine implements Closeable {
                 ? overrideStats
                 : collectTermStatsInternal(query, snapshots, memSnapshot);
 
-            // 1. Search in-memory write buffer
+            // 1. Search in-memory write buffer (always exhaustive; buffer is small)
             Map<Integer, Double> memScores = query.evaluate(memSnapshot, scorer, effectiveStats);
             for (Map.Entry<Integer, Double> entry : memScores.entrySet()) {
                 int localId = entry.getKey();
@@ -638,14 +663,45 @@ public final class DiskShardEngine implements Closeable {
                 }
             }
 
-            // 2. Search on-disk segments using immutable snapshot LiveDocs and unified stats
-            for (SegmentSnapshot snap : snapshots) {
-                Map<Integer, Double> segScores = snap.reader().evaluate(query, scorer, snap.liveDocs(), effectiveStats);
-                for (Map.Entry<Integer, Double> entry : segScores.entrySet()) {
-                    String extId = snap.reader().getExternalId(entry.getKey());
-                    collector.collect(entry.getKey(), extId, entry.getValue());
+            // 2. Search on-disk segments using Block-Max WAND (for pure disjunctions) or exhaustive scorer
+            List<TermQuery> wandTerms = (mode != ScoringMode.EXHAUSTIVE && targetK < 1000)
+                ? extractPureDisjunctionTerms(query)
+                : null;
+
+            boolean usedWand = wandTerms != null && !wandTerms.isEmpty() && !snapshots.isEmpty();
+            boolean anyPruned = false;
+            long postingsVisited = 0L;
+            long blocksSkipped = 0L;
+
+            if (usedWand) {
+                for (SegmentSnapshot snap : snapshots) {
+                    BlockMaxWandScorer.WandStats ws = snap.reader().evaluateWand(
+                        wandTerms, scorer, snap.liveDocs(), effectiveStats, collector
+                    );
+                    postingsVisited += ws.postingsVisited();
+                    blocksSkipped += ws.blocksSkipped();
+                    if (ws.pruned()) {
+                        anyPruned = true;
+                    }
+                }
+            } else {
+                for (SegmentSnapshot snap : snapshots) {
+                    Map<Integer, Double> segScores = snap.reader().evaluate(query, scorer, snap.liveDocs(), effectiveStats);
+                    postingsVisited += segScores.size();
+                    for (Map.Entry<Integer, Double> entry : segScores.entrySet()) {
+                        String extId = snap.reader().getExternalId(entry.getKey());
+                        collector.collect(entry.getKey(), extId, entry.getValue());
+                    }
                 }
             }
+
+            this.lastQueryProfile = new QueryProfile(
+                usedWand ? "block_max_wand" : "exhaustive",
+                snapshots.size(),
+                postingsVisited,
+                blocksSkipped,
+                anyPruned
+            );
 
             List<TopKCollector.ScoredDoc> topDocs = collector.topDocs();
             Set<String> queryTerms = extractQueryTerms(query);
@@ -664,12 +720,33 @@ public final class DiskShardEngine implements Closeable {
             }
 
             long tookMs = (System.nanoTime() - startTime) / 1_000_000;
-            return new SearchResult(hits, collector.totalHits(), true, tookMs, offset, limit);
+            return new SearchResult(hits, collector.totalHits(), !anyPruned, tookMs, offset, limit);
         } finally {
             for (SegmentSnapshot snap : snapshots) {
                 snap.reader().decRef();
             }
         }
+    }
+
+    private static List<TermQuery> extractPureDisjunctionTerms(Query query) {
+        if (query instanceof TermQuery tq) {
+            return List.of(tq);
+        }
+        if (query instanceof BooleanQuery bq) {
+            List<TermQuery> terms = new ArrayList<>();
+            for (BooleanClause clause : bq.clauses()) {
+                if (clause.occur() != BooleanClause.Occur.SHOULD) {
+                    return null;
+                }
+                if (clause.query() instanceof TermQuery tq) {
+                    terms.add(tq);
+                } else {
+                    return null;
+                }
+            }
+            return terms.isEmpty() ? null : terms;
+        }
+        return null;
     }
 
     private Document getDocumentById(String extId, List<SegmentSnapshot> snapshots, InvertedIndex mem) throws IOException {

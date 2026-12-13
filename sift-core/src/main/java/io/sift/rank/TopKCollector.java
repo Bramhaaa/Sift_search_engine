@@ -61,7 +61,10 @@ public final class TopKCollector {
             return;
         }
 
-        ScoredDoc candidate = new ScoredDoc(docId, externalId, score);
+        // Canonicalize to 12 decimal places to eliminate 1-ULP IEEE-754 summation-order drift
+        // between exhaustive and WAND scorers so true ties always break deterministically by externalId.
+        double canonicalScore = Math.rint(score * 1e12) / 1e12;
+        ScoredDoc candidate = new ScoredDoc(docId, externalId, canonicalScore);
 
         if (minHeap.size() < k) {
             minHeap.add(candidate);
@@ -72,6 +75,18 @@ public final class TopKCollector {
                 minHeap.add(candidate);
             }
         }
+    }
+
+    public double threshold() {
+        if (minHeap.size() < k) {
+            return 0.0;
+        }
+        ScoredDoc worst = minHeap.peek();
+        return worst != null ? worst.score() : 0.0;
+    }
+
+    public int size() {
+        return minHeap.size();
     }
 
     public long totalHits() {
