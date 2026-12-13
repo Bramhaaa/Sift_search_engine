@@ -9,6 +9,21 @@ ROOT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 "${ROOT_DIR}/bench/scripts/fetch_beir.sh"
 
 CORPUS="${ROOT_DIR}/bench/data/scifact/corpus.jsonl"
+
+echo "[seed] Waiting for broker at ${BROKER_URL} to report UP..."
+READY=0
+for i in $(seq 1 30); do
+  if curl -fsS "${BROKER_URL}/actuator/health" 2>/dev/null | grep -q '"status":"UP"'; then
+    READY=1
+    break
+  fi
+  sleep 1
+done
+if [ "${READY}" -ne 1 ]; then
+  echo "[seed] ERROR: Broker at ${BROKER_URL} did not become healthy within 30s"
+  exit 1
+fi
+
 echo "[seed] Indexing BEIR SciFact corpus into ${BROKER_URL}..."
 
 python3 - "${CORPUS}" "${BROKER_URL}" "${TOKEN}" <<'PY'
