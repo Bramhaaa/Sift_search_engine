@@ -4,6 +4,7 @@ import io.sift.broker.cluster.ClusterRoutingTable;
 import io.sift.broker.model.DistributedSearchResult;
 import io.sift.broker.service.BrokerScatterGather;
 import io.sift.broker.service.BrokerWriteRouter;
+import io.sift.broker.service.TokenBucketRateLimiter;
 import io.sift.query.QueryParseException;
 import io.sift.rpc.dto.BulkIndexRequest;
 import io.sift.rpc.dto.BulkIndexResponse;
@@ -34,21 +35,28 @@ import java.util.UUID;
 @RequestMapping("/api/v1")
 public class BrokerApiController {
 
+    private static final int MAX_QUERY_LENGTH = 1024;
+    private static final int MAX_LIMIT = 100;
+    private static final int MAX_PAGE_DEPTH = 1000;
+
     private final BrokerScatterGather scatterGather;
     private final BrokerWriteRouter writeRouter;
     private final ClusterRoutingTable routingTable;
     private final String requiredBearerToken;
+    private final TokenBucketRateLimiter rateLimiter;
 
     public BrokerApiController(
         BrokerScatterGather scatterGather,
         BrokerWriteRouter writeRouter,
         ClusterRoutingTable routingTable,
-        @Value("${sift.security.bearer-token:}") String requiredBearerToken
+        @Value("${sift.security.bearer-token:}") String requiredBearerToken,
+        @Value("${sift.rate-limit.rps:100}") double rateLimitRps
     ) {
         this.scatterGather = scatterGather;
         this.writeRouter = writeRouter;
         this.routingTable = routingTable;
         this.requiredBearerToken = requiredBearerToken;
+        this.rateLimiter = new TokenBucketRateLimiter(rateLimitRps, Math.max(20.0, rateLimitRps * 2.0));
     }
 
     // -------------------------------------------------------------
@@ -56,12 +64,28 @@ public class BrokerApiController {
     // -------------------------------------------------------------
 
     @GetMapping("/search")
-    public ResponseEntity<DistributedSearchResult> search(
+    public ResponseEntity<?> search(
         @RequestParam("q") String query,
         @RequestParam(value = "offset", defaultValue = "0") int offset,
         @RequestParam(value = "limit", defaultValue = "10") int limit,
-        @RequestParam(value = "stats", defaultValue = "global") String statsMode
+        @RequestParam(value = "stats", defaultValue = "global") String statsMode,
+        HttpServletRequest httpRequest
     ) {
+        String clientIp = httpRequest != null && httpRequest.getRemoteAddr() != null ? httpRequest.getRemoteAddr() : "local";
+        if (!rateLimiter.tryConsume(clientIp)) {
+            return ResponseEntity.status(HttpStatus.TOO_MANY_REQUESTS)
+                .header("Retry-After", "1")
+                .body(new ErrorResponse("RATE_LIMITED", "Rate limit exceeded; retry shortly", UUID.randomUUID().toString()));
+        }
+        if (query == null || query.isBlank()) {
+            throw new IllegalArgumentException("Query parameter 'q' must not be empty");
+        }
+        if (query.length() > MAX_QUERY_LENGTH) {
+            throw new IllegalArgumentException("Query exceeds maximum length of " + MAX_QUERY_LENGTH + " characters");
+        }
+        if (offset < 0 || limit < 1 || limit > MAX_LIMIT || offset + limit > MAX_PAGE_DEPTH) {
+            throw new IllegalArgumentException("Invalid paging: offset >= 0, 1 <= limit <= " + MAX_LIMIT + ", offset + limit <= " + MAX_PAGE_DEPTH);
+        }
         DistributedSearchResult result = "local".equalsIgnoreCase(statsMode)
             ? scatterGather.search(query, offset, limit, false)
             : scatterGather.search(query, offset, limit);

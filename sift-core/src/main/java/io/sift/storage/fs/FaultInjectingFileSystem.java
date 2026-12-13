@@ -34,6 +34,7 @@ public final class FaultInjectingFileSystem implements FileSystem {
     private final FileSystem delegate;
     private final AtomicInteger operationCount = new AtomicInteger(0);
     private volatile int failAtOp = -1;
+    private volatile boolean countByteWrites = true;
     private volatile boolean crashTriggered = false;
     private volatile OperationType lastCrashOpType = null;
 
@@ -43,6 +44,10 @@ public final class FaultInjectingFileSystem implements FileSystem {
 
     public FaultInjectingFileSystem(FileSystem delegate) {
         this.delegate = Objects.requireNonNull(delegate);
+    }
+
+    public void setCountByteWrites(boolean countByteWrites) {
+        this.countByteWrites = countByteWrites;
     }
 
     public void setFailAtOperation(int opNumber) {
@@ -102,6 +107,9 @@ public final class FaultInjectingFileSystem implements FileSystem {
     private void recordOp(OperationType type) throws IOException {
         if (crashTriggered) {
             throw new IOException("FileSystem has crashed (subsequent operations disallowed)");
+        }
+        if (type == OperationType.WRITE && !countByteWrites) {
+            return;
         }
         int count = operationCount.incrementAndGet();
         if (failAtOp > 0 && count >= failAtOp) {

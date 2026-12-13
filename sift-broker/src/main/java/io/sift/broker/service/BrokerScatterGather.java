@@ -1,6 +1,7 @@
 package io.sift.broker.service;
 
 import io.sift.analysis.StandardAnalyzer;
+import io.sift.broker.client.ShardCircuitBreaker;
 import io.sift.broker.client.ShardClient;
 import io.sift.broker.cluster.ClusterRoutingTable;
 import io.sift.broker.model.DistributedSearchResult;
@@ -38,6 +39,7 @@ public final class BrokerScatterGather {
 
     private final ClusterRoutingTable routingTable;
     private final ShardClient shardClient;
+    private final ShardCircuitBreaker circuitBreaker;
     private final QueryParser queryParser;
     private final Duration queryTimeout;
     private final ExecutorService virtualThreadExecutor;
@@ -49,9 +51,14 @@ public final class BrokerScatterGather {
     public BrokerScatterGather(ClusterRoutingTable routingTable, ShardClient shardClient, Duration queryTimeout) {
         this.routingTable = Objects.requireNonNull(routingTable);
         this.shardClient = Objects.requireNonNull(shardClient);
+        this.circuitBreaker = new ShardCircuitBreaker();
         this.queryTimeout = queryTimeout != null ? queryTimeout : Duration.ofSeconds(2);
         this.queryParser = new QueryParser(new StandardAnalyzer());
         this.virtualThreadExecutor = Executors.newVirtualThreadPerTaskExecutor();
+    }
+
+    public ShardCircuitBreaker circuitBreaker() {
+        return circuitBreaker;
     }
 
     public DistributedSearchResult search(String queryString, int offset, int limit) {
@@ -97,24 +104,31 @@ public final class BrokerScatterGather {
 
                 ShardRpc.QueryRequest req = new ShardRpc.QueryRequest(queryString, targetK, currentEpoch, statsToSend);
 
-                // Try primary first
-                try {
-                    ShardRpc.QueryResponse resp = shardClient.queryShard(route.primaryUrl(), sId, req, queryTimeout);
-                    shardsSucceeded.incrementAndGet();
-                    return resp;
-                } catch (Exception ePrimary) {
-                    // Failover / hedged retry to replica if available (Section 6.3, 7.5)
-                    for (String replicaUrl : route.replicaUrls()) {
-                        try {
-                            ShardRpc.QueryResponse resp = shardClient.queryShard(replicaUrl, sId, req, queryTimeout);
-                            shardsSucceeded.incrementAndGet();
-                            return resp;
-                        } catch (Exception ignored) {
-                        }
+                // Try primary first (unless circuit breaker is OPEN)
+                if (circuitBreaker.allowRequest(route.primaryUrl())) {
+                    try {
+                        ShardRpc.QueryResponse resp = shardClient.queryShard(route.primaryUrl(), sId, req, queryTimeout);
+                        circuitBreaker.recordSuccess(route.primaryUrl());
+                        shardsSucceeded.incrementAndGet();
+                        return resp;
+                    } catch (Exception ePrimary) {
+                        circuitBreaker.recordFailure(route.primaryUrl());
                     }
-                    shardsFailed.incrementAndGet();
-                    return null;
                 }
+                // Failover / hedged retry to replica if available (Section 6.3, 7.5)
+                for (String replicaUrl : route.replicaUrls()) {
+                    if (!circuitBreaker.allowRequest(replicaUrl)) continue;
+                    try {
+                        ShardRpc.QueryResponse resp = shardClient.queryShard(replicaUrl, sId, req, queryTimeout);
+                        circuitBreaker.recordSuccess(replicaUrl);
+                        shardsSucceeded.incrementAndGet();
+                        return resp;
+                    } catch (Exception ignored) {
+                        circuitBreaker.recordFailure(replicaUrl);
+                    }
+                }
+                shardsFailed.incrementAndGet();
+                return null;
             }, virtualThreadExecutor);
 
             futures.add(future);
