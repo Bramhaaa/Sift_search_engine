@@ -132,4 +132,55 @@ public class ShardClient {
 
         return httpClient.send(builder.build(), HttpResponse.BodyHandlers.ofString());
     }
+
+    public HttpResponse<String> replicateBatch(String replicaUrl, int shardId, ShardRpc.ReplicationBatch batch, Duration timeout) throws IOException, InterruptedException {
+        String url = replicaUrl + "/api/v1/internal/shards/" + shardId + "/replicate";
+        String body = mapper.writeValueAsString(batch);
+        HttpRequest req = HttpRequest.newBuilder()
+            .uri(URI.create(url))
+            .timeout(timeout)
+            .header("Content-Type", "application/json")
+            .header("X-Sift-Epoch", String.valueOf(batch.epoch()))
+            .POST(HttpRequest.BodyPublishers.ofString(body))
+            .build();
+        return httpClient.send(req, HttpResponse.BodyHandlers.ofString());
+    }
+
+    public HttpResponse<String> pushEpoch(String nodeUrl, int shardId, long epoch, Duration timeout) throws IOException, InterruptedException {
+        String url = nodeUrl + "/api/v1/internal/shards/" + shardId + "/epoch";
+        String body = mapper.writeValueAsString(java.util.Map.of("epoch", epoch));
+        HttpRequest req = HttpRequest.newBuilder()
+            .uri(URI.create(url))
+            .timeout(timeout)
+            .header("Content-Type", "application/json")
+            .POST(HttpRequest.BodyPublishers.ofString(body))
+            .build();
+        return httpClient.send(req, HttpResponse.BodyHandlers.ofString());
+    }
+
+    public HttpResponse<String> refreshNode(String nodeUrl, String bearerToken, Duration timeout) throws IOException, InterruptedException {
+        String url = nodeUrl + "/api/v1/refresh";
+        HttpRequest.Builder builder = HttpRequest.newBuilder()
+            .uri(URI.create(url))
+            .timeout(timeout)
+            .POST(HttpRequest.BodyPublishers.noBody());
+        if (bearerToken != null && !bearerToken.isBlank()) {
+            builder.header("Authorization", "Bearer " + bearerToken);
+        }
+        return httpClient.send(builder.build(), HttpResponse.BodyHandlers.ofString());
+    }
+
+    public boolean checkHealth(String nodeUrl, Duration timeout) {
+        try {
+            HttpRequest req = HttpRequest.newBuilder()
+                .uri(URI.create(nodeUrl + "/actuator/health"))
+                .timeout(timeout)
+                .GET()
+                .build();
+            HttpResponse<String> resp = httpClient.send(req, HttpResponse.BodyHandlers.ofString());
+            return resp.statusCode() == 200;
+        } catch (Exception e) {
+            return false;
+        }
+    }
 }

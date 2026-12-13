@@ -53,17 +53,26 @@ class BrokerWriteRouterTest {
 
         BrokerWriteRouter router = new BrokerWriteRouter(table, mockClient);
 
-        // doc-0 hashes to a specific shard, doc-1 to another
-        int shard0 = table.getShardIdForDoc("doc-0");
-        int shard1 = table.getShardIdForDoc("doc-1");
+        // Pick two document IDs that deterministically map to shard 0 and shard 1 under Murmur3
+        String idForShard0 = null;
+        String idForShard1 = null;
+        for (int i = 0; i < 100 && (idForShard0 == null || idForShard1 == null); i++) {
+            String candidate = "doc-" + i;
+            if (table.getShardIdForDoc(candidate) == 0 && idForShard0 == null) idForShard0 = candidate;
+            if (table.getShardIdForDoc(candidate) == 1 && idForShard1 == null) idForShard1 = candidate;
+        }
+        assertThat(idForShard0).isNotNull();
+        assertThat(idForShard1).isNotNull();
 
         BulkIndexRequest request = new BulkIndexRequest(List.of(
-            new DocumentDto("doc-0", "Title 0", "Body 0", Map.of()),
-            new DocumentDto("doc-1", "Title 1", "Body 1", Map.of())
+            new DocumentDto(idForShard0, "Title 0", "Body 0", Map.of()),
+            new DocumentDto(idForShard1, "Title 1", "Body 1", Map.of())
         ));
 
         BulkIndexResponse response = router.routeBulk(request, "secret");
 
+        assertThat(routedToNode0).hasSize(1);
+        assertThat(routedToNode1).hasSize(1);
         assertThat(response.items()).hasSize(2);
         assertThat(response.items().stream().map(BulkIndexResponse.ItemResult::status).toList())
             .containsOnly("CREATED");
