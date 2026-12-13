@@ -90,6 +90,17 @@ public final class LuceneEngineWrapper implements Closeable {
         return hits;
     }
 
+    /**
+     * Escapes natural-language query text (e.g. BEIR claims) safely before parsing.
+     */
+    public List<LuceneHit> searchNaturalLanguage(String rawText, int topK) throws Exception {
+        String escaped = org.apache.lucene.queryparser.classic.QueryParser.escape(rawText);
+        if (escaped.isBlank()) {
+            return List.of();
+        }
+        return search(escaped, topK);
+    }
+
     @Override
     public void close() throws IOException {
         if (reader != null) {
