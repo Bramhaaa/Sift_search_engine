@@ -93,9 +93,9 @@ export default function ClusterPage() {
                     <span>breaker={node.circuitBreaker}</span>
                     {node.stats && (
                       <>
-                        <span>docs={node.stats.liveDocCount.toLocaleString()}</span>
-                        <span>segments={node.stats.segmentCount}</span>
-                        <span>seq={node.stats.coveredSeqNo}</span>
+                        <span>docs={(node.stats.liveDocuments ?? 0).toLocaleString()}</span>
+                        <span>segments={node.stats.segmentCount ?? 0}</span>
+                        <span>seq={node.stats.coveredSeqNo ?? 0}</span>
                       </>
                     )}
                   </div>

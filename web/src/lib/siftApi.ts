@@ -47,11 +47,11 @@ export interface NodeInfo {
   healthy: boolean;
   circuitBreaker: string;
   stats?: {
-    totalDocCount: number;
-    liveDocCount: number;
-    segmentCount: number;
-    coveredSeqNo: number;
-    segments: Array<{
+    totalDocuments?: number;
+    liveDocuments?: number;
+    segmentCount?: number;
+    coveredSeqNo?: number;
+    segments?: Array<{
       name: string;
       docCount: number;
       deletedCount: number;
@@ -148,8 +148,8 @@ const replayState: {
           healthy: true,
           circuitBreaker: "CLOSED",
           stats: {
-            totalDocCount: 2592,
-            liveDocCount: 2592,
+            totalDocuments: 2592,
+            liveDocuments: 2592,
             segmentCount: 2,
             coveredSeqNo: 2592,
             segments: [
@@ -164,8 +164,8 @@ const replayState: {
           healthy: true,
           circuitBreaker: "CLOSED",
           stats: {
-            totalDocCount: 2592,
-            liveDocCount: 2592,
+            totalDocuments: 2592,
+            liveDocuments: 2592,
             segmentCount: 2,
             coveredSeqNo: 2592,
             segments: [
@@ -188,8 +188,8 @@ const replayState: {
           healthy: true,
           circuitBreaker: "CLOSED",
           stats: {
-            totalDocCount: 2591,
-            liveDocCount: 2591,
+            totalDocuments: 2591,
+            liveDocuments: 2591,
             segmentCount: 2,
             coveredSeqNo: 2591,
             segments: [
@@ -204,8 +204,8 @@ const replayState: {
           healthy: true,
           circuitBreaker: "CLOSED",
           stats: {
-            totalDocCount: 2591,
-            liveDocCount: 2591,
+            totalDocuments: 2591,
+            liveDocuments: 2591,
             segmentCount: 2,
             coveredSeqNo: 2591,
             segments: [
