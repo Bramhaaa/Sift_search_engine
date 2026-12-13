@@ -1,0 +1,42 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root {
+  --bg: #f7f8fa;
+  --surface: #ffffff;
+  --border: #e4e7ec;
+  --ink: #101828;
+  --muted: #475467;
+  --accent: #1d4ed8;
+}
+
+.dark {
+  --bg: #0d1117;
+  --surface: #161b22;
+  --border: #30363d;
+  --ink: #e6edf3;
+  --muted: #8b949e;
+  --accent: #58a6ff;
+}
+
+body {
+  background-color: var(--bg);
+  color: var(--ink);
+}
+
+.snippet-highlight em,
+.snippet-highlight mark {
+  background-color: #fef3c7;
+  color: #92400e;
+  font-style: normal;
+  font-weight: 600;
+  padding: 0 2px;
+  border-radius: 2px;
+}
+
+.dark .snippet-highlight em,
+.dark .snippet-highlight mark {
+  background-color: #422006;
+  color: #fcd34d;
+}
