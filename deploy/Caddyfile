@@ -1,0 +1,12 @@
+{$SIFT_DOMAIN::80} {
+    # Expose only public read/explain/cluster/demo endpoints; internal node ports stay inside Docker network
+    @allowed {
+        path /api/v1/search* /api/v1/doc/* /api/v1/explain* /api/v1/cluster* /api/v1/admin/nodes/* /api/v1/admin/shards/*/promote* /actuator/health /swagger-ui* /v3/api-docs*
+    }
+    handle @allowed {
+        reverse_proxy broker:8080
+    }
+    handle {
+        respond "Forbidden" 403
+    }
+}

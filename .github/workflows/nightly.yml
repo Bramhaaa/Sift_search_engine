@@ -1,0 +1,21 @@
+name: Nightly Stress & Fuzz
+
+on:
+  schedule:
+    - cron: "0 3 * * *"
+  workflow_dispatch:
+
+jobs:
+  nightly-crash-and-bench:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+          cache: maven
+      - name: 5,000 randomized power-loss crash trials
+        run: ./mvnw -B -pl sift-core test -Dtest=FaultInjectionCrashTest -Dsift.crash.trials=5000
+      - name: Quick BEIR + Lucene benchmark smoke
+        run: ./bench/run-all.sh --quick

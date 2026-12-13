@@ -1,0 +1,96 @@
+services:
+  node-0-primary:
+    build: .
+    environment:
+      SIFT_ROLE: node
+      SERVER_PORT: 8081
+      SIFT_DATA_DIR: /data/shard-0-primary
+      SIFT_BEARER_TOKEN: ${SIFT_BEARER_TOKEN:-demo-write-token}
+      SIFT_DEMO_MODE: ${SIFT_DEMO_MODE:-true}
+      JAVA_OPTS: "-Xmx384m -XX:+UseG1GC"
+    volumes:
+      - node0_primary:/data
+    restart: unless-stopped
+
+  node-0-replica:
+    build: .
+    environment:
+      SIFT_ROLE: node
+      SERVER_PORT: 8082
+      SIFT_DATA_DIR: /data/shard-0-replica
+      SIFT_BEARER_TOKEN: ${SIFT_BEARER_TOKEN:-demo-write-token}
+      SIFT_DEMO_MODE: ${SIFT_DEMO_MODE:-true}
+      JAVA_OPTS: "-Xmx384m -XX:+UseG1GC"
+    volumes:
+      - node0_replica:/data
+    restart: unless-stopped
+
+  node-1-primary:
+    build: .
+    environment:
+      SIFT_ROLE: node
+      SERVER_PORT: 8083
+      SIFT_DATA_DIR: /data/shard-1-primary
+      SIFT_BEARER_TOKEN: ${SIFT_BEARER_TOKEN:-demo-write-token}
+      SIFT_DEMO_MODE: ${SIFT_DEMO_MODE:-true}
+      JAVA_OPTS: "-Xmx384m -XX:+UseG1GC"
+    volumes:
+      - node1_primary:/data
+    restart: unless-stopped
+
+  node-1-replica:
+    build: .
+    environment:
+      SIFT_ROLE: node
+      SERVER_PORT: 8084
+      SIFT_DATA_DIR: /data/shard-1-replica
+      SIFT_BEARER_TOKEN: ${SIFT_BEARER_TOKEN:-demo-write-token}
+      SIFT_DEMO_MODE: ${SIFT_DEMO_MODE:-true}
+      JAVA_OPTS: "-Xmx384m -XX:+UseG1GC"
+    volumes:
+      - node1_replica:/data
+    restart: unless-stopped
+
+  broker:
+    build: .
+    depends_on:
+      - node-0-primary
+      - node-0-replica
+      - node-1-primary
+      - node-1-replica
+    environment:
+      SIFT_ROLE: broker
+      SERVER_PORT: 8080
+      SIFT_CLUSTER_SHARD_COUNT: 2
+      SIFT_SHARD_0_URLS: "http://node-0-primary:8081,http://node-0-replica:8082"
+      SIFT_SHARD_1_URLS: "http://node-1-primary:8083,http://node-1-replica:8084"
+      SIFT_BEARER_TOKEN: ${SIFT_BEARER_TOKEN:-demo-write-token}
+      SIFT_DEMO_MODE: ${SIFT_DEMO_MODE:-true}
+      SIFT_RATE_LIMIT_RPS: ${SIFT_RATE_LIMIT_RPS:-60}
+      JAVA_OPTS: "-Xmx256m -XX:+UseG1GC"
+    ports:
+      - "8080:8080"
+    restart: unless-stopped
+
+  caddy:
+    image: caddy:2-alpine
+    depends_on:
+      - broker
+    ports:
+      - "80:80"
+      - "443:443"
+    environment:
+      SIFT_DOMAIN: ${SIFT_DOMAIN:-:80}
+    volumes:
+      - ./deploy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    restart: unless-stopped
+
+volumes:
+  node0_primary:
+  node0_replica:
+  node1_primary:
+  node1_replica:
+  caddy_data:
+  caddy_config:
