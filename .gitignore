@@ -9,3 +9,6 @@ bench/data/
 web/node_modules/
 web/.next/
 web/out/
+*.pem
+.env
+.vercel
