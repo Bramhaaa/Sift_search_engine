@@ -5,8 +5,13 @@ import io.sift.broker.client.ShardClient;
 import io.sift.broker.cluster.ClusterRoutingTable;
 import io.sift.broker.model.DistributedSearchResult;
 import io.sift.engine.Hit;
+import io.sift.query.BooleanClause;
+import io.sift.query.BooleanQuery;
+import io.sift.query.PhraseQuery;
 import io.sift.query.Query;
 import io.sift.query.QueryParser;
+import io.sift.query.TermQuery;
+import io.sift.rank.GlobalCollectionStats;
 import io.sift.rank.TopKCollector;
 import io.sift.rpc.ShardRpc;
 
@@ -50,14 +55,25 @@ public final class BrokerScatterGather {
     }
 
     public DistributedSearchResult search(String queryString, int offset, int limit) {
+        return search(queryString, offset, limit, true);
+    }
+
+    public DistributedSearchResult search(String queryString, int offset, int limit, boolean useGlobalStats) {
         long startTime = System.nanoTime();
 
         // 1. Validate and parse query once
         Query query = queryParser.parse(queryString);
+        Set<String> queryTerms = extractQueryTerms(query);
 
         int targetK = offset + limit;
         int shardCount = routingTable.shardCount();
         long currentEpoch = routingTable.epoch();
+
+        // 1b. Optional DFS global statistics phase (default ON for cross-shard BM25 comparability)
+        ShardRpc.GlobalStatsPayload globalStatsPayload = null;
+        if (useGlobalStats) {
+            globalStatsPayload = gatherGlobalStats(queryString, shardCount, currentEpoch);
+        }
 
         AtomicInteger shardsQueried = new AtomicInteger(0);
         AtomicInteger shardsSucceeded = new AtomicInteger(0);
@@ -65,6 +81,7 @@ public final class BrokerScatterGather {
         AtomicLong totalMatches = new AtomicLong(0);
 
         List<CompletableFuture<ShardRpc.QueryResponse>> futures = new ArrayList<>();
+        final ShardRpc.GlobalStatsPayload statsToSend = globalStatsPayload;
 
         // 2. Scatter phase (Query Phase)
         for (int shardId = 0; shardId < shardCount; shardId++) {
@@ -78,7 +95,7 @@ public final class BrokerScatterGather {
                     return null;
                 }
 
-                ShardRpc.QueryRequest req = new ShardRpc.QueryRequest(queryString, targetK, currentEpoch);
+                ShardRpc.QueryRequest req = new ShardRpc.QueryRequest(queryString, targetK, currentEpoch, statsToSend);
 
                 // Try primary first
                 try {
@@ -146,7 +163,7 @@ public final class BrokerScatterGather {
                 ClusterRoutingTable.ShardRoute route = routingTable.getRoute(sId);
                 if (route == null) return;
                 try {
-                    ShardRpc.FetchRequest freq = new ShardRpc.FetchRequest(docIds, Collections.emptySet());
+                    ShardRpc.FetchRequest freq = new ShardRpc.FetchRequest(docIds, queryTerms);
                     ShardRpc.FetchResponse fresp = shardClient.fetchDocs(route.primaryUrl(), sId, freq, queryTimeout);
                     synchronized (fetchedDetails) {
                         for (ShardRpc.FetchedDoc fd : fresp.documents()) {
@@ -157,7 +174,7 @@ public final class BrokerScatterGather {
                     // Fallback to replica on fetch failure
                     for (String repUrl : route.replicaUrls()) {
                         try {
-                            ShardRpc.FetchRequest freq = new ShardRpc.FetchRequest(docIds, Collections.emptySet());
+                            ShardRpc.FetchRequest freq = new ShardRpc.FetchRequest(docIds, queryTerms);
                             ShardRpc.FetchResponse fresp = shardClient.fetchDocs(repUrl, sId, freq, queryTimeout);
                             synchronized (fetchedDetails) {
                                 for (ShardRpc.FetchedDoc fd : fresp.documents()) {
@@ -199,5 +216,63 @@ public final class BrokerScatterGather {
             offset,
             limit
         );
+    }
+
+    private ShardRpc.GlobalStatsPayload gatherGlobalStats(String queryString, int shardCount, long currentEpoch) {
+        List<CompletableFuture<ShardRpc.TermStatsResponse>> statsFutures = new ArrayList<>();
+        for (int shardId = 0; shardId < shardCount; shardId++) {
+            final int sId = shardId;
+            statsFutures.add(CompletableFuture.supplyAsync(() -> {
+                ClusterRoutingTable.ShardRoute route = routingTable.getRoute(sId);
+                if (route == null) return null;
+                ShardRpc.TermStatsRequest req = new ShardRpc.TermStatsRequest(queryString, currentEpoch);
+                try {
+                    return shardClient.collectStats(route.primaryUrl(), sId, req, queryTimeout);
+                } catch (Exception ePrimary) {
+                    for (String replicaUrl : route.replicaUrls()) {
+                        try {
+                            return shardClient.collectStats(replicaUrl, sId, req, queryTimeout);
+                        } catch (Exception ignored) {
+                        }
+                    }
+                    return null;
+                }
+            }, virtualThreadExecutor));
+        }
+
+        CompletableFuture.allOf(statsFutures.toArray(new CompletableFuture[0])).join();
+
+        List<GlobalCollectionStats> parts = new ArrayList<>();
+        for (CompletableFuture<ShardRpc.TermStatsResponse> f : statsFutures) {
+            ShardRpc.TermStatsResponse r = f.join();
+            if (r != null) {
+                parts.add(new GlobalCollectionStats(r.totalDocs(), r.fieldTotalLengths(), r.termDocFreqs()));
+            }
+        }
+        if (parts.isEmpty()) {
+            return null;
+        }
+        GlobalCollectionStats merged = GlobalCollectionStats.merge(parts);
+        return new ShardRpc.GlobalStatsPayload(merged.totalDocs(), merged.fieldTotalLengths(), merged.termDocFreqs());
+    }
+
+    private Set<String> extractQueryTerms(Query query) {
+        Set<String> terms = new HashSet<>();
+        collectTerms(query, terms);
+        return terms;
+    }
+
+    private void collectTerms(Query query, Set<String> out) {
+        if (query instanceof TermQuery tq) {
+            out.add(tq.term());
+        } else if (query instanceof PhraseQuery pq) {
+            out.addAll(pq.terms());
+        } else if (query instanceof BooleanQuery bq) {
+            for (BooleanClause clause : bq.clauses()) {
+                if (clause.occur() != BooleanClause.Occur.MUST_NOT) {
+                    collectTerms(clause.query(), out);
+                }
+            }
+        }
     }
 }

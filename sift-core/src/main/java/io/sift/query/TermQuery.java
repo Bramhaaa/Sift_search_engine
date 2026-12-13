@@ -3,6 +3,7 @@ package io.sift.query;
 import io.sift.index.InvertedIndex;
 import io.sift.index.Posting;
 import io.sift.rank.BM25Scorer;
+import io.sift.rank.CollectionStats;
 
 import java.util.HashMap;
 import java.util.List;
@@ -45,34 +46,34 @@ public final class TermQuery implements Query {
     }
 
     @Override
-    public Map<Integer, Double> evaluate(InvertedIndex index, BM25Scorer scorer) {
+    public Map<Integer, Double> evaluate(InvertedIndex index, BM25Scorer scorer, CollectionStats stats) {
         Map<Integer, Double> scores = new HashMap<>();
 
         if (field != null) {
-            scoreField(index, scorer, field, boost, scores);
+            scoreField(index, scorer, stats, field, boost, scores);
         } else {
             // Search default fields: title (boost 2.0 per FR-RNK-6) and body (boost 1.0)
-            scoreField(index, scorer, "title", 2.0 * boost, scores);
-            scoreField(index, scorer, "body", 1.0 * boost, scores);
+            scoreField(index, scorer, stats, "title", 2.0 * boost, scores);
+            scoreField(index, scorer, stats, "body", 1.0 * boost, scores);
         }
 
         return scores;
     }
 
-    private void scoreField(InvertedIndex index, BM25Scorer scorer, String targetField, double fieldBoost, Map<Integer, Double> out) {
+    private void scoreField(InvertedIndex index, BM25Scorer scorer, CollectionStats stats, String targetField, double fieldBoost, Map<Integer, Double> out) {
         List<Posting> postings = index.getPostings(targetField, term);
         if (postings.isEmpty()) {
             return;
         }
 
-        int totalDocs = index.documentCount();
-        int docFreq = postings.size();
+        long totalDocs = stats != null ? stats.totalDocs() : index.documentCount();
+        long docFreq = stats != null ? stats.docFreq(targetField, term) : postings.size();
         double idf = scorer.idf(totalDocs, docFreq);
         if (idf <= 0.0) {
             return;
         }
 
-        double avgdl = index.getAverageDocumentLength(targetField);
+        double avgdl = stats != null ? stats.avgDocLength(targetField) : index.getAverageDocumentLength(targetField);
 
         for (Posting posting : postings) {
             int docId = posting.docId();

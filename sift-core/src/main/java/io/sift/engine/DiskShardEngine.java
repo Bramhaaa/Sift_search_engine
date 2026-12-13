@@ -12,6 +12,8 @@ import io.sift.query.Query;
 import io.sift.query.QueryParser;
 import io.sift.query.TermQuery;
 import io.sift.rank.BM25Scorer;
+import io.sift.rank.CollectionStats;
+import io.sift.rank.GlobalCollectionStats;
 import io.sift.rank.TopKCollector;
 import io.sift.storage.fs.FileSystem;
 import io.sift.storage.manifest.Manifest;
@@ -498,12 +500,110 @@ public final class DiskShardEngine implements Closeable {
         }
     }
 
-    public SearchResult search(String queryString, int offset, int limit) throws IOException {
+    public GlobalCollectionStats collectTermStats(String queryString) throws IOException {
         Query query = queryParser.parse(queryString);
-        return search(query, offset, limit);
+        return collectTermStats(query);
+    }
+
+    public GlobalCollectionStats collectTermStats(Query query) throws IOException {
+        List<SegmentSnapshot> snapshots;
+        InvertedIndex memSnapshot;
+        synchronized (writeLock) {
+            snapshots = new ArrayList<>(liveSegmentReaders.size());
+            for (DiskSegmentReader r : liveSegmentReaders) {
+                r.incRef();
+                snapshots.add(new SegmentSnapshot(r, r.liveDocs()));
+            }
+            memSnapshot = memIndex;
+        }
+        try {
+            return collectTermStatsInternal(query, snapshots, memSnapshot);
+        } finally {
+            for (SegmentSnapshot snap : snapshots) {
+                snap.reader().decRef();
+            }
+        }
+    }
+
+    private GlobalCollectionStats collectTermStatsInternal(Query query, List<SegmentSnapshot> snapshots, InvertedIndex memSnapshot) {
+        Map<String, Set<String>> fieldTerms = extractFieldTerms(query);
+        long totalDocs = memSnapshot.documentCount();
+        Map<String, Long> fieldTotalLengths = new HashMap<>();
+        for (String field : fieldTerms.keySet()) {
+            fieldTotalLengths.put(field, memSnapshot.totalFieldLength(field));
+        }
+
+        Map<String, Map<String, Long>> termDocFreqs = new HashMap<>();
+        for (Map.Entry<String, Set<String>> fe : fieldTerms.entrySet()) {
+            String field = fe.getKey();
+            Map<String, Long> dfMap = termDocFreqs.computeIfAbsent(field, k -> new HashMap<>());
+            for (String term : fe.getValue()) {
+                dfMap.merge(term, (long) memSnapshot.docFreq(field, term), Long::sum);
+            }
+        }
+
+        for (SegmentSnapshot snap : snapshots) {
+            DiskSegmentReader r = snap.reader();
+            totalDocs += r.docCount();
+            for (String field : fieldTerms.keySet()) {
+                fieldTotalLengths.merge(field, r.totalFieldLength(field), Long::sum);
+            }
+            for (Map.Entry<String, Set<String>> fe : fieldTerms.entrySet()) {
+                String field = fe.getKey();
+                Map<String, Long> dfMap = termDocFreqs.get(field);
+                for (String term : fe.getValue()) {
+                    dfMap.merge(term, (long) r.docFreq(field, term), Long::sum);
+                }
+            }
+        }
+
+        return new GlobalCollectionStats(totalDocs, fieldTotalLengths, termDocFreqs);
+    }
+
+    private Map<String, Set<String>> extractFieldTerms(Query query) {
+        Map<String, Set<String>> out = new HashMap<>();
+        out.put("title", new HashSet<>());
+        out.put("body", new HashSet<>());
+        collectFieldTerms(query, out);
+        return out;
+    }
+
+    private void collectFieldTerms(Query query, Map<String, Set<String>> out) {
+        if (query instanceof TermQuery tq) {
+            if (tq.field() != null) {
+                out.computeIfAbsent(tq.field(), k -> new HashSet<>()).add(tq.term());
+            } else {
+                out.get("title").add(tq.term());
+                out.get("body").add(tq.term());
+            }
+        } else if (query instanceof PhraseQuery pq) {
+            if (pq.field() != null) {
+                out.computeIfAbsent(pq.field(), k -> new HashSet<>()).addAll(pq.terms());
+            } else {
+                out.get("title").addAll(pq.terms());
+                out.get("body").addAll(pq.terms());
+            }
+        } else if (query instanceof BooleanQuery bq) {
+            for (BooleanClause clause : bq.clauses()) {
+                collectFieldTerms(clause.query(), out);
+            }
+        }
+    }
+
+    public SearchResult search(String queryString, int offset, int limit) throws IOException {
+        return search(queryString, offset, limit, null);
+    }
+
+    public SearchResult search(String queryString, int offset, int limit, CollectionStats overrideStats) throws IOException {
+        Query query = queryParser.parse(queryString);
+        return search(query, offset, limit, overrideStats);
     }
 
     public SearchResult search(Query query, int offset, int limit) throws IOException {
+        return search(query, offset, limit, null);
+    }
+
+    public SearchResult search(Query query, int offset, int limit, CollectionStats overrideStats) throws IOException {
         long startTime = System.nanoTime();
         int targetK = offset + limit;
         TopKCollector collector = new TopKCollector(targetK);
@@ -521,8 +621,13 @@ public final class DiskShardEngine implements Closeable {
         }
 
         try {
+            // Use global DFS stats if supplied; otherwise compute shard-wide stats across all live segments + buffer
+            CollectionStats effectiveStats = overrideStats != null
+                ? overrideStats
+                : collectTermStatsInternal(query, snapshots, memSnapshot);
+
             // 1. Search in-memory write buffer
-            Map<Integer, Double> memScores = query.evaluate(memSnapshot, scorer);
+            Map<Integer, Double> memScores = query.evaluate(memSnapshot, scorer, effectiveStats);
             for (Map.Entry<Integer, Double> entry : memScores.entrySet()) {
                 int localId = entry.getKey();
                 if (!memSnapshot.isDeleted(localId)) {
@@ -533,9 +638,9 @@ public final class DiskShardEngine implements Closeable {
                 }
             }
 
-            // 2. Search on-disk segments using immutable snapshot LiveDocs
+            // 2. Search on-disk segments using immutable snapshot LiveDocs and unified stats
             for (SegmentSnapshot snap : snapshots) {
-                Map<Integer, Double> segScores = snap.reader().evaluate(query, scorer, snap.liveDocs());
+                Map<Integer, Double> segScores = snap.reader().evaluate(query, scorer, snap.liveDocs(), effectiveStats);
                 for (Map.Entry<Integer, Double> entry : segScores.entrySet()) {
                     String extId = snap.reader().getExternalId(entry.getKey());
                     collector.collect(entry.getKey(), extId, entry.getValue());

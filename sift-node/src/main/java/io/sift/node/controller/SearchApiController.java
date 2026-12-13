@@ -134,6 +134,15 @@ public class SearchApiController {
     // Internal RPC Endpoints (Broker to Shard)
     // -------------------------------------------------------------
 
+    @PostMapping("/internal/shards/{shardId}/stats")
+    public ResponseEntity<ShardRpc.TermStatsResponse> internalStats(
+        @PathVariable("shardId") int shardId,
+        @RequestBody ShardRpc.TermStatsRequest request
+    ) throws IOException {
+        ShardRpc.TermStatsResponse response = service.collectStatsInternal(shardId, request);
+        return ResponseEntity.ok(response);
+    }
+
     @PostMapping("/internal/shards/{shardId}/query")
     public ResponseEntity<ShardRpc.QueryResponse> internalQuery(
         @PathVariable("shardId") int shardId,

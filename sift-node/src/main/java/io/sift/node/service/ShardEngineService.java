@@ -75,9 +75,21 @@ public class ShardEngineService {
         return engine.search(query, offset, limit);
     }
 
+    public ShardRpc.TermStatsResponse collectStatsInternal(int shardId, ShardRpc.TermStatsRequest request) throws IOException {
+        long start = System.nanoTime();
+        io.sift.rank.GlobalCollectionStats stats = engine.collectTermStats(request.queryString());
+        long tookMs = (System.nanoTime() - start) / 1_000_000;
+        return new ShardRpc.TermStatsResponse(shardId, stats.totalDocs(), stats.fieldTotalLengths(), stats.termDocFreqs(), tookMs);
+    }
+
     public ShardRpc.QueryResponse queryInternal(int shardId, ShardRpc.QueryRequest request) throws IOException {
         long start = System.nanoTime();
-        SearchResult res = engine.search(request.queryString(), 0, request.topK());
+        io.sift.rank.CollectionStats globalStats = null;
+        if (request.globalStats() != null) {
+            ShardRpc.GlobalStatsPayload p = request.globalStats();
+            globalStats = new io.sift.rank.GlobalCollectionStats(p.totalDocs(), p.fieldTotalLengths(), p.termDocFreqs());
+        }
+        SearchResult res = engine.search(request.queryString(), 0, request.topK(), globalStats);
         List<ShardRpc.DocScore> scores = res.hits().stream()
             .map(h -> new ShardRpc.DocScore(h.id(), h.score()))
             .toList();
@@ -90,11 +102,11 @@ public class ShardEngineService {
         SnippetGenerator snippetGen = new SnippetGenerator(new io.sift.analysis.StandardAnalyzer());
 
         for (String id : request.documentIds()) {
-            // Search or get document
-            SearchResult res = engine.search("id:" + id, 0, 1);
-            if (!res.hits().isEmpty()) {
-                Hit hit = res.hits().getFirst();
-                fetched.add(new ShardRpc.FetchedDoc(hit.id(), hit.title(), hit.snippet()));
+            Document doc = engine.getDocument(id);
+            if (doc != null) {
+                String source = doc.body().isEmpty() ? doc.title() : doc.body();
+                String snippet = snippetGen.generateSnippet(source, request.queryTerms());
+                fetched.add(new ShardRpc.FetchedDoc(doc.id(), doc.title(), snippet));
             } else {
                 fetched.add(new ShardRpc.FetchedDoc(id, "", ""));
             }

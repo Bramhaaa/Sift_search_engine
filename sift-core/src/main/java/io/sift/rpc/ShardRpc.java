@@ -1,6 +1,7 @@
 package io.sift.rpc;
 
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 
@@ -11,9 +12,43 @@ public final class ShardRpc {
 
     private ShardRpc() {}
 
-    public record QueryRequest(String queryString, int topK, long epoch) {
+    public record GlobalStatsPayload(
+        long totalDocs,
+        Map<String, Long> fieldTotalLengths,
+        Map<String, Map<String, Long>> termDocFreqs
+    ) {
+        public GlobalStatsPayload {
+            fieldTotalLengths = fieldTotalLengths == null ? Map.of() : Map.copyOf(fieldTotalLengths);
+            termDocFreqs = termDocFreqs == null ? Map.of() : termDocFreqs;
+        }
+    }
+
+    public record TermStatsRequest(String queryString, long epoch) {
+        public TermStatsRequest {
+            Objects.requireNonNull(queryString, "queryString must not be null");
+        }
+    }
+
+    public record TermStatsResponse(
+        int shardId,
+        long totalDocs,
+        Map<String, Long> fieldTotalLengths,
+        Map<String, Map<String, Long>> termDocFreqs,
+        long tookMs
+    ) {
+        public TermStatsResponse {
+            fieldTotalLengths = fieldTotalLengths == null ? Map.of() : Map.copyOf(fieldTotalLengths);
+            termDocFreqs = termDocFreqs == null ? Map.of() : termDocFreqs;
+        }
+    }
+
+    public record QueryRequest(String queryString, int topK, long epoch, GlobalStatsPayload globalStats) {
         public QueryRequest {
             Objects.requireNonNull(queryString, "queryString must not be null");
+        }
+
+        public QueryRequest(String queryString, int topK, long epoch) {
+            this(queryString, topK, epoch, null);
         }
     }
 

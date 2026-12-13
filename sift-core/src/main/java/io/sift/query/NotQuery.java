@@ -2,6 +2,7 @@ package io.sift.query;
 
 import io.sift.index.InvertedIndex;
 import io.sift.rank.BM25Scorer;
+import io.sift.rank.CollectionStats;
 
 import java.util.Collections;
 import java.util.Map;
@@ -18,7 +19,7 @@ public record NotQuery(Query query) implements Query {
     }
 
     @Override
-    public Map<Integer, Double> evaluate(InvertedIndex index, BM25Scorer scorer) {
+    public Map<Integer, Double> evaluate(InvertedIndex index, BM25Scorer scorer, CollectionStats stats) {
         // Standalone NOT query has no positive documents
         return Collections.emptyMap();
     }

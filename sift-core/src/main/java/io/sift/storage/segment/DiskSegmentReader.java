@@ -165,13 +165,17 @@ public final class DiskSegmentReader implements Closeable {
     }
 
     public synchronized Map<Integer, Double> evaluate(io.sift.query.Query query, io.sift.rank.BM25Scorer scorer, LiveDocs snapshotLiveDocs) throws IOException {
+        return evaluate(query, scorer, snapshotLiveDocs, null);
+    }
+
+    public synchronized Map<Integer, Double> evaluate(io.sift.query.Query query, io.sift.rank.BM25Scorer scorer, LiveDocs snapshotLiveDocs, io.sift.rank.CollectionStats stats) throws IOException {
         ensureOpen();
         if (query instanceof io.sift.query.TermQuery tq) {
-            return evaluateTerm(tq, scorer, snapshotLiveDocs);
+            return evaluateTerm(tq, scorer, snapshotLiveDocs, stats);
         } else if (query instanceof io.sift.query.PhraseQuery pq) {
-            return evaluatePhrase(pq, scorer, snapshotLiveDocs);
+            return evaluatePhrase(pq, scorer, snapshotLiveDocs, stats);
         } else if (query instanceof io.sift.query.BooleanQuery bq) {
-            return evaluateBoolean(bq, scorer, snapshotLiveDocs);
+            return evaluateBoolean(bq, scorer, snapshotLiveDocs, stats);
         }
         return Collections.emptyMap();
     }
@@ -191,27 +195,27 @@ public final class DiskSegmentReader implements Closeable {
         return evaluate(query, scorer, snap);
     }
 
-    private Map<Integer, Double> evaluateTerm(io.sift.query.TermQuery tq, io.sift.rank.BM25Scorer scorer, LiveDocs snap) throws IOException {
+    private Map<Integer, Double> evaluateTerm(io.sift.query.TermQuery tq, io.sift.rank.BM25Scorer scorer, LiveDocs snap, io.sift.rank.CollectionStats stats) throws IOException {
         Map<Integer, Double> scores = new HashMap<>();
         if (tq.field() != null) {
-            scoreTermField(tq.field(), tq.term(), tq.boost(), scorer, snap, scores);
+            scoreTermField(tq.field(), tq.term(), tq.boost(), scorer, snap, stats, scores);
         } else {
-            scoreTermField("title", tq.term(), 2.0 * tq.boost(), scorer, snap, scores);
-            scoreTermField("body", tq.term(), 1.0 * tq.boost(), scorer, snap, scores);
+            scoreTermField("title", tq.term(), 2.0 * tq.boost(), scorer, snap, stats, scores);
+            scoreTermField("body", tq.term(), 1.0 * tq.boost(), scorer, snap, stats, scores);
         }
         return scores;
     }
 
-    private void scoreTermField(String field, String term, double boost, io.sift.rank.BM25Scorer scorer, LiveDocs snap, Map<Integer, Double> out) throws IOException {
+    private void scoreTermField(String field, String term, double boost, io.sift.rank.BM25Scorer scorer, LiveDocs snap, io.sift.rank.CollectionStats stats, Map<Integer, Double> out) throws IOException {
         List<Posting> postings = getPostings(field, term);
         if (postings.isEmpty()) return;
 
-        int totalDocs = docCount();
-        int df = postings.size();
+        long totalDocs = stats != null ? stats.totalDocs() : docCount();
+        long df = stats != null ? stats.docFreq(field, term) : postings.size();
         double idf = scorer.idf(totalDocs, df);
         if (idf <= 0.0) return;
 
-        double avgdl = totalDocs > 0 ? (double) totalFieldLength(field) / totalDocs : 1.0;
+        double avgdl = stats != null ? stats.avgDocLength(field) : (totalDocs > 0 ? (double) totalFieldLength(field) / totalDocs : 1.0);
         for (Posting p : postings) {
             int docId = p.docId();
             if (snap != null && snap.isDeleted(docId)) continue;
@@ -224,18 +228,18 @@ public final class DiskSegmentReader implements Closeable {
         }
     }
 
-    private Map<Integer, Double> evaluatePhrase(io.sift.query.PhraseQuery pq, io.sift.rank.BM25Scorer scorer, LiveDocs snap) throws IOException {
+    private Map<Integer, Double> evaluatePhrase(io.sift.query.PhraseQuery pq, io.sift.rank.BM25Scorer scorer, LiveDocs snap, io.sift.rank.CollectionStats stats) throws IOException {
         Map<Integer, Double> scores = new HashMap<>();
         if (pq.field() != null) {
-            scorePhraseField(pq.field(), pq.terms(), pq.positions(), pq.boost(), scorer, snap, scores);
+            scorePhraseField(pq.field(), pq.terms(), pq.positions(), pq.boost(), scorer, snap, stats, scores);
         } else {
-            scorePhraseField("title", pq.terms(), pq.positions(), 2.0 * pq.boost(), scorer, snap, scores);
-            scorePhraseField("body", pq.terms(), pq.positions(), 1.0 * pq.boost(), scorer, snap, scores);
+            scorePhraseField("title", pq.terms(), pq.positions(), 2.0 * pq.boost(), scorer, snap, stats, scores);
+            scorePhraseField("body", pq.terms(), pq.positions(), 1.0 * pq.boost(), scorer, snap, stats, scores);
         }
         return scores;
     }
 
-    private void scorePhraseField(String field, List<String> terms, List<Integer> positions, double boost, io.sift.rank.BM25Scorer scorer, LiveDocs snap, Map<Integer, Double> out) throws IOException {
+    private void scorePhraseField(String field, List<String> terms, List<Integer> positions, double boost, io.sift.rank.BM25Scorer scorer, LiveDocs snap, io.sift.rank.CollectionStats stats, Map<Integer, Double> out) throws IOException {
         if (terms.isEmpty()) return;
 
         List<List<Posting>> termPostings = new ArrayList<>();
@@ -266,8 +270,8 @@ public final class DiskSegmentReader implements Closeable {
             if (candidateDocs.isEmpty()) return;
         }
 
-        int totalDocs = docCount();
-        double avgdl = totalDocs > 0 ? (double) totalFieldLength(field) / totalDocs : 1.0;
+        long totalDocs = stats != null ? stats.totalDocs() : docCount();
+        double avgdl = stats != null ? stats.avgDocLength(field) : (totalDocs > 0 ? (double) totalFieldLength(field) / totalDocs : 1.0);
 
         List<Map<Integer, Set<Integer>>> termPosLookups = new ArrayList<>();
         for (List<Posting> postings : termPostings) {
@@ -302,7 +306,7 @@ public final class DiskSegmentReader implements Closeable {
                 int docLen = getDocumentLength(field, docId);
                 double totalScore = 0.0;
                 for (String term : terms) {
-                    int df = docFreq(field, term);
+                    long df = stats != null ? stats.docFreq(field, term) : docFreq(field, term);
                     double idf = scorer.idf(totalDocs, df);
                     totalScore += scorer.scoreTerm(phraseFreq, docLen, avgdl, idf);
                 }
@@ -314,7 +318,7 @@ public final class DiskSegmentReader implements Closeable {
         }
     }
 
-    private Map<Integer, Double> evaluateBoolean(io.sift.query.BooleanQuery bq, io.sift.rank.BM25Scorer scorer, LiveDocs snap) throws IOException {
+    private Map<Integer, Double> evaluateBoolean(io.sift.query.BooleanQuery bq, io.sift.rank.BM25Scorer scorer, LiveDocs snap, io.sift.rank.CollectionStats stats) throws IOException {
         List<io.sift.query.BooleanClause> mustClauses = new ArrayList<>();
         List<io.sift.query.BooleanClause> shouldClauses = new ArrayList<>();
         List<io.sift.query.BooleanClause> mustNotClauses = new ArrayList<>();
@@ -329,7 +333,7 @@ public final class DiskSegmentReader implements Closeable {
 
         Set<Integer> excludedDocs = new java.util.HashSet<>();
         for (io.sift.query.BooleanClause clause : mustNotClauses) {
-            excludedDocs.addAll(evaluate(clause.query(), scorer, snap).keySet());
+            excludedDocs.addAll(evaluate(clause.query(), scorer, snap, stats).keySet());
         }
 
         Map<Integer, Double> resultMap = new HashMap<>();
@@ -337,7 +341,7 @@ public final class DiskSegmentReader implements Closeable {
         if (!mustClauses.isEmpty()) {
             Map<Integer, Double> intersection = null;
             for (io.sift.query.BooleanClause clause : mustClauses) {
-                Map<Integer, Double> clauseRes = evaluate(clause.query(), scorer, snap);
+                Map<Integer, Double> clauseRes = evaluate(clause.query(), scorer, snap, stats);
                 if (intersection == null) {
                     intersection = new HashMap<>(clauseRes);
                 } else {
@@ -354,7 +358,7 @@ public final class DiskSegmentReader implements Closeable {
 
             if (!shouldClauses.isEmpty() && !resultMap.isEmpty()) {
                 for (io.sift.query.BooleanClause clause : shouldClauses) {
-                    Map<Integer, Double> shouldRes = evaluate(clause.query(), scorer, snap);
+                    Map<Integer, Double> shouldRes = evaluate(clause.query(), scorer, snap, stats);
                     for (Map.Entry<Integer, Double> e : shouldRes.entrySet()) {
                         if (resultMap.containsKey(e.getKey())) {
                             resultMap.merge(e.getKey(), e.getValue(), Double::sum);
@@ -364,7 +368,7 @@ public final class DiskSegmentReader implements Closeable {
             }
         } else {
             for (io.sift.query.BooleanClause clause : shouldClauses) {
-                Map<Integer, Double> shouldRes = evaluate(clause.query(), scorer, snap);
+                Map<Integer, Double> shouldRes = evaluate(clause.query(), scorer, snap, stats);
                 for (Map.Entry<Integer, Double> e : shouldRes.entrySet()) {
                     resultMap.merge(e.getKey(), e.getValue(), Double::sum);
                 }

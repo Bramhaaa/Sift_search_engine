@@ -59,9 +59,12 @@ public class BrokerApiController {
     public ResponseEntity<DistributedSearchResult> search(
         @RequestParam("q") String query,
         @RequestParam(value = "offset", defaultValue = "0") int offset,
-        @RequestParam(value = "limit", defaultValue = "10") int limit
+        @RequestParam(value = "limit", defaultValue = "10") int limit,
+        @RequestParam(value = "stats", defaultValue = "global") String statsMode
     ) {
-        DistributedSearchResult result = scatterGather.search(query, offset, limit);
+        DistributedSearchResult result = "local".equalsIgnoreCase(statsMode)
+            ? scatterGather.search(query, offset, limit, false)
+            : scatterGather.search(query, offset, limit);
         return ResponseEntity.ok(result);
     }
 

@@ -3,6 +3,7 @@ package io.sift.query;
 import io.sift.index.InvertedIndex;
 import io.sift.index.Posting;
 import io.sift.rank.BM25Scorer;
+import io.sift.rank.CollectionStats;
 
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -70,20 +71,20 @@ public final class PhraseQuery implements Query {
     }
 
     @Override
-    public Map<Integer, Double> evaluate(InvertedIndex index, BM25Scorer scorer) {
+    public Map<Integer, Double> evaluate(InvertedIndex index, BM25Scorer scorer, CollectionStats stats) {
         Map<Integer, Double> scores = new HashMap<>();
 
         if (field != null) {
-            scoreField(index, scorer, field, boost, scores);
+            scoreField(index, scorer, stats, field, boost, scores);
         } else {
-            scoreField(index, scorer, "title", 2.0 * boost, scores);
-            scoreField(index, scorer, "body", 1.0 * boost, scores);
+            scoreField(index, scorer, stats, "title", 2.0 * boost, scores);
+            scoreField(index, scorer, stats, "body", 1.0 * boost, scores);
         }
 
         return scores;
     }
 
-    private void scoreField(InvertedIndex index, BM25Scorer scorer, String targetField, double fieldBoost, Map<Integer, Double> out) {
+    private void scoreField(InvertedIndex index, BM25Scorer scorer, CollectionStats stats, String targetField, double fieldBoost, Map<Integer, Double> out) {
         if (terms.isEmpty()) {
             return;
         }
@@ -123,8 +124,8 @@ public final class PhraseQuery implements Query {
         }
 
         // Now for each matching docId, check for sequential adjacency: pos(i+1) == pos(i) + 1
-        int totalDocs = index.documentCount();
-        double avgdl = index.getAverageDocumentLength(targetField);
+        long totalDocs = stats != null ? stats.totalDocs() : index.documentCount();
+        double avgdl = stats != null ? stats.avgDocLength(targetField) : index.getAverageDocumentLength(targetField);
 
         // Pre-build posting position lookups per term for candidate docs
         List<Map<Integer, Set<Integer>>> termPosLookups = new ArrayList<>();
@@ -162,7 +163,7 @@ public final class PhraseQuery implements Query {
                 int docLen = index.getDocumentLength(targetField, docId);
                 double totalScore = 0.0;
                 for (String term : terms) {
-                    int docFreq = index.docFreq(targetField, term);
+                    long docFreq = stats != null ? stats.docFreq(targetField, term) : index.docFreq(targetField, term);
                     double idf = scorer.idf(totalDocs, docFreq);
                     totalScore += scorer.scoreTerm(phraseFreq, docLen, avgdl, idf);
                 }

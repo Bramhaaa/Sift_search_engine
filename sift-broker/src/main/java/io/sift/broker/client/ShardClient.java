@@ -30,6 +30,26 @@ public class ShardClient {
         this.mapper = Objects.requireNonNull(mapper);
     }
 
+    public ShardRpc.TermStatsResponse collectStats(String nodeUrl, int shardId, ShardRpc.TermStatsRequest request, Duration timeout) throws IOException, InterruptedException {
+        String url = nodeUrl + "/api/v1/internal/shards/" + shardId + "/stats";
+        String body = mapper.writeValueAsString(request);
+
+        HttpRequest req = HttpRequest.newBuilder()
+            .uri(URI.create(url))
+            .timeout(timeout)
+            .header("Content-Type", "application/json")
+            .header("X-Sift-Epoch", String.valueOf(request.epoch()))
+            .POST(HttpRequest.BodyPublishers.ofString(body))
+            .build();
+
+        HttpResponse<String> resp = httpClient.send(req, HttpResponse.BodyHandlers.ofString());
+        if (resp.statusCode() != 200) {
+            throw new IOException("Shard stats failed with status " + resp.statusCode() + ": " + resp.body());
+        }
+
+        return mapper.readValue(resp.body(), ShardRpc.TermStatsResponse.class);
+    }
+
     public ShardRpc.QueryResponse queryShard(String nodeUrl, int shardId, ShardRpc.QueryRequest request, Duration timeout) throws IOException, InterruptedException {
         String url = nodeUrl + "/api/v1/internal/shards/" + shardId + "/query";
         String body = mapper.writeValueAsString(request);

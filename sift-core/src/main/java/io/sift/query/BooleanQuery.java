@@ -2,6 +2,7 @@ package io.sift.query;
 
 import io.sift.index.InvertedIndex;
 import io.sift.rank.BM25Scorer;
+import io.sift.rank.CollectionStats;
 
 import java.util.ArrayList;
 import java.util.Collections;
@@ -32,7 +33,7 @@ public final class BooleanQuery implements Query {
     }
 
     @Override
-    public Map<Integer, Double> evaluate(InvertedIndex index, BM25Scorer scorer) {
+    public Map<Integer, Double> evaluate(InvertedIndex index, BM25Scorer scorer, CollectionStats stats) {
         List<BooleanClause> mustClauses = new ArrayList<>();
         List<BooleanClause> shouldClauses = new ArrayList<>();
         List<BooleanClause> mustNotClauses = new ArrayList<>();
@@ -48,7 +49,7 @@ public final class BooleanQuery implements Query {
         // 1. Gather all excluded document IDs from MUST_NOT clauses
         Set<Integer> excludedDocIds = new HashSet<>();
         for (BooleanClause clause : mustNotClauses) {
-            Map<Integer, Double> res = clause.query().evaluate(index, scorer);
+            Map<Integer, Double> res = clause.query().evaluate(index, scorer, stats);
             excludedDocIds.addAll(res.keySet());
         }
 
@@ -59,7 +60,7 @@ public final class BooleanQuery implements Query {
             Map<Integer, Double> intersectionScores = null;
 
             for (BooleanClause clause : mustClauses) {
-                Map<Integer, Double> clauseRes = clause.query().evaluate(index, scorer);
+                Map<Integer, Double> clauseRes = clause.query().evaluate(index, scorer, stats);
                 if (intersectionScores == null) {
                     intersectionScores = new HashMap<>(clauseRes);
                 } else {
@@ -82,7 +83,7 @@ public final class BooleanQuery implements Query {
             // If there are also SHOULD clauses, add their scores if matching
             if (!shouldClauses.isEmpty() && !resultMap.isEmpty()) {
                 for (BooleanClause clause : shouldClauses) {
-                    Map<Integer, Double> shouldRes = clause.query().evaluate(index, scorer);
+                    Map<Integer, Double> shouldRes = clause.query().evaluate(index, scorer, stats);
                     for (Map.Entry<Integer, Double> entry : shouldRes.entrySet()) {
                         if (resultMap.containsKey(entry.getKey())) {
                             resultMap.merge(entry.getKey(), entry.getValue(), Double::sum);
@@ -93,7 +94,7 @@ public final class BooleanQuery implements Query {
         } else {
             // Only SHOULD clauses (union)
             for (BooleanClause clause : shouldClauses) {
-                Map<Integer, Double> clauseRes = clause.query().evaluate(index, scorer);
+                Map<Integer, Double> clauseRes = clause.query().evaluate(index, scorer, stats);
                 for (Map.Entry<Integer, Double> entry : clauseRes.entrySet()) {
                     resultMap.merge(entry.getKey(), entry.getValue(), Double::sum);
                 }
