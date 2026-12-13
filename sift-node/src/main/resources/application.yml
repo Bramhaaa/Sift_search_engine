@@ -1,17 +1,18 @@
 server:
-  port: 8080
+  port: 8081
 
 sift:
-  data-dir: ./data/shard-0
+  data-dir: "${SIFT_DATA_DIR:./data/shard-0}"
   security:
-    bearer-token: "sift-secret-token"
-
-spring:
-  application:
-    name: sift-node
+    bearer-token: "${SIFT_BEARER_TOKEN:sift-secret-token}"
+  demo:
+    mode: ${SIFT_DEMO_MODE:false}
 
 management:
   endpoints:
     web:
       exposure:
-        include: health,info,metrics
+        include: health,metrics,prometheus
+  endpoint:
+    health:
+      show-details: always

@@ -1,9 +1,12 @@
 package io.sift.broker.controller;
 
+import com.fasterxml.jackson.databind.ObjectMapper;
+import io.sift.broker.client.ShardClient;
 import io.sift.broker.cluster.ClusterRoutingTable;
 import io.sift.broker.model.DistributedSearchResult;
 import io.sift.broker.service.BrokerScatterGather;
 import io.sift.broker.service.BrokerWriteRouter;
+import io.sift.broker.service.ClusterControllerService;
 import io.sift.broker.service.TokenBucketRateLimiter;
 import io.sift.query.QueryParseException;
 import io.sift.rpc.dto.BulkIndexRequest;
@@ -42,20 +45,30 @@ public class BrokerApiController {
     private final BrokerScatterGather scatterGather;
     private final BrokerWriteRouter writeRouter;
     private final ClusterRoutingTable routingTable;
+    private final ShardClient shardClient;
+    private final ClusterControllerService controller;
     private final String requiredBearerToken;
+    private final boolean demoMode;
     private final TokenBucketRateLimiter rateLimiter;
+    private final ObjectMapper mapper = new ObjectMapper();
 
     public BrokerApiController(
         BrokerScatterGather scatterGather,
         BrokerWriteRouter writeRouter,
         ClusterRoutingTable routingTable,
+        ShardClient shardClient,
+        ClusterControllerService controller,
         @Value("${sift.security.bearer-token:}") String requiredBearerToken,
+        @Value("${sift.demo.mode:false}") boolean demoMode,
         @Value("${sift.rate-limit.rps:100}") double rateLimitRps
     ) {
         this.scatterGather = scatterGather;
         this.writeRouter = writeRouter;
         this.routingTable = routingTable;
+        this.shardClient = shardClient;
+        this.controller = controller;
         this.requiredBearerToken = requiredBearerToken;
+        this.demoMode = demoMode;
         this.rateLimiter = new TokenBucketRateLimiter(rateLimitRps, Math.max(20.0, rateLimitRps * 2.0));
     }
 
@@ -90,6 +103,152 @@ public class BrokerApiController {
             ? scatterGather.search(query, offset, limit, false)
             : scatterGather.search(query, offset, limit);
         return ResponseEntity.ok(result);
+    }
+
+    @GetMapping("/doc/{id}")
+    public ResponseEntity<String> getDocument(@PathVariable("id") String id) throws IOException, InterruptedException {
+        int shardId = routingTable.getShardIdForDoc(id);
+        ClusterRoutingTable.ShardRoute route = routingTable.getRoute(shardId);
+        if (route == null) {
+            return ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE)
+                .body("{\"code\":\"NO_ROUTE\",\"message\":\"No route for shard " + shardId + "\"}");
+        }
+        try {
+            HttpResponse<String> resp = shardClient.getJson(route.primaryUrl() + "/api/v1/documents/" + id, java.time.Duration.ofSeconds(2));
+            return ResponseEntity.status(resp.statusCode()).body(resp.body());
+        } catch (Exception e) {
+            for (String rep : route.replicaUrls()) {
+                try {
+                    HttpResponse<String> resp = shardClient.getJson(rep + "/api/v1/documents/" + id, java.time.Duration.ofSeconds(2));
+                    return ResponseEntity.status(resp.statusCode()).body(resp.body());
+                } catch (Exception ignored) {
+                }
+            }
+            return ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE)
+                .body("{\"code\":\"SHARD_UNAVAILABLE\",\"message\":\"Shard " + shardId + " unreachable\"}");
+        }
+    }
+
+    @GetMapping("/explain")
+    public ResponseEntity<String> explain(
+        @RequestParam("q") String query,
+        @RequestParam("id") String docId
+    ) throws IOException, InterruptedException {
+        int shardId = routingTable.getShardIdForDoc(docId);
+        ClusterRoutingTable.ShardRoute route = routingTable.getRoute(shardId);
+        if (route == null) {
+            return ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE)
+                .body("{\"code\":\"NO_ROUTE\",\"message\":\"No route for shard " + shardId + "\"}");
+        }
+        String encodedQ = java.net.URLEncoder.encode(query, java.nio.charset.StandardCharsets.UTF_8);
+        String encodedId = java.net.URLEncoder.encode(docId, java.nio.charset.StandardCharsets.UTF_8);
+        try {
+            HttpResponse<String> resp = shardClient.getJson(
+                route.primaryUrl() + "/api/v1/explain?q=" + encodedQ + "&id=" + encodedId,
+                java.time.Duration.ofSeconds(2));
+            return ResponseEntity.status(resp.statusCode()).body(resp.body());
+        } catch (Exception e) {
+            for (String rep : route.replicaUrls()) {
+                try {
+                    HttpResponse<String> resp = shardClient.getJson(
+                        rep + "/api/v1/explain?q=" + encodedQ + "&id=" + encodedId,
+                        java.time.Duration.ofSeconds(2));
+                    return ResponseEntity.status(resp.statusCode()).body(resp.body());
+                } catch (Exception ignored) {
+                }
+            }
+            return ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE)
+                .body("{\"code\":\"SHARD_UNAVAILABLE\",\"message\":\"Shard " + shardId + " unreachable\"}");
+        }
+    }
+
+    @GetMapping("/cluster")
+    public ResponseEntity<Map<String, Object>> getClusterTopology() {
+        java.util.List<Map<String, Object>> shards = new java.util.ArrayList<>();
+        for (Map.Entry<Integer, ClusterRoutingTable.ShardRoute> entry : routingTable.allRoutes().entrySet()) {
+            ClusterRoutingTable.ShardRoute route = entry.getValue();
+            java.util.List<Map<String, Object>> nodes = new java.util.ArrayList<>();
+            for (String url : route.allNodeUrls()) {
+                String role = url.equals(route.primaryUrl()) ? "PRIMARY"
+                    : route.replicaUrls().contains(url) ? "REPLICA_ISR" : "OUT_OF_SYNC";
+                Map<String, Object> nodeInfo = new java.util.LinkedHashMap<>();
+                nodeInfo.put("url", url);
+                nodeInfo.put("role", role);
+                nodeInfo.put("circuitBreaker", scatterGather.circuitBreaker().state(url).name());
+                try {
+                    HttpResponse<String> statsResp = shardClient.getJson(url + "/api/v1/stats", java.time.Duration.ofMillis(800));
+                    if (statsResp.statusCode() == 200) {
+                        nodeInfo.put("healthy", true);
+                        nodeInfo.put("stats", mapper.readValue(statsResp.body(), Map.class));
+                    } else {
+                        nodeInfo.put("healthy", false);
+                    }
+                } catch (Exception e) {
+                    nodeInfo.put("healthy", false);
+                }
+                nodes.add(nodeInfo);
+            }
+            shards.add(Map.of(
+                "shardId", route.shardId(),
+                "primaryUrl", route.primaryUrl(),
+                "replicaUrls", route.replicaUrls(),
+                "outOfSyncUrls", route.outOfSyncUrls(),
+                "nodes", nodes
+            ));
+        }
+        return ResponseEntity.ok(Map.of(
+            "epoch", routingTable.epoch(),
+            "shardCount", routingTable.shardCount(),
+            "demoMode", demoMode,
+            "shards", shards
+        ));
+    }
+
+    @PostMapping("/admin/refresh")
+    public ResponseEntity<Map<String, String>> adminRefresh(
+        @RequestHeader(value = "Authorization", required = false) String authHeader
+    ) {
+        validateAuth(authHeader);
+        writeRouter.refreshAllShards(extractToken(authHeader));
+        return ResponseEntity.ok(Map.of("status", "REFRESHED"));
+    }
+
+    @PostMapping("/admin/nodes/kill")
+    public ResponseEntity<?> adminKillNode(@RequestParam("url") String nodeUrl) throws IOException, InterruptedException {
+        if (!demoMode) {
+            return ResponseEntity.status(HttpStatus.FORBIDDEN)
+                .body(new ErrorResponse("DEMO_MODE_DISABLED", "Chaos endpoints require sift.demo.mode=true", UUID.randomUUID().toString()));
+        }
+        HttpResponse<String> resp = shardClient.postEmpty(nodeUrl + "/api/v1/internal/chaos/kill", java.time.Duration.ofSeconds(2));
+        return ResponseEntity.status(resp.statusCode()).body(resp.body());
+    }
+
+    @PostMapping("/admin/nodes/restart")
+    public ResponseEntity<?> adminRestartNode(@RequestParam("url") String nodeUrl) throws IOException, InterruptedException {
+        if (!demoMode) {
+            return ResponseEntity.status(HttpStatus.FORBIDDEN)
+                .body(new ErrorResponse("DEMO_MODE_DISABLED", "Chaos endpoints require sift.demo.mode=true", UUID.randomUUID().toString()));
+        }
+        HttpResponse<String> resp = shardClient.postEmpty(nodeUrl + "/api/v1/internal/chaos/restart", java.time.Duration.ofSeconds(5));
+        return ResponseEntity.status(resp.statusCode()).body(resp.body());
+    }
+
+    @PostMapping("/admin/shards/{shardId}/promote")
+    public ResponseEntity<?> adminPromoteShard(
+        @PathVariable("shardId") int shardId,
+        @RequestParam("replicaUrl") String replicaUrl,
+        @RequestHeader(value = "Authorization", required = false) String authHeader
+    ) {
+        if (!demoMode) {
+            validateAuth(authHeader);
+        }
+        long newEpoch = controller.promoteReplica(shardId, replicaUrl);
+        return ResponseEntity.ok(Map.of(
+            "status", "PROMOTED",
+            "shardId", shardId,
+            "newPrimaryUrl", replicaUrl,
+            "newEpoch", newEpoch
+        ));
     }
 
     // -------------------------------------------------------------

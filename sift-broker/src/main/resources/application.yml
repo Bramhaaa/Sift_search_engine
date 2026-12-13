@@ -3,16 +3,22 @@ server:
 
 sift:
   cluster:
-    shard-count: 4
+    shard-count: 2
+    health-check:
+      enabled: true
+      interval-ms: 1000
   security:
-    bearer-token: "sift-secret-token"
-
-spring:
-  application:
-    name: sift-broker
+    bearer-token: "${SIFT_BEARER_TOKEN:sift-secret-token}"
+  demo:
+    mode: ${SIFT_DEMO_MODE:false}
+  rate-limit:
+    rps: ${SIFT_RATE_LIMIT_RPS:100}
 
 management:
   endpoints:
     web:
       exposure:
-        include: health,info,metrics
+        include: health,metrics,prometheus
+  endpoint:
+    health:
+      show-details: always

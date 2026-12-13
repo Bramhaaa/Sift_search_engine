@@ -783,6 +783,68 @@ public final class DiskShardEngine implements Closeable {
         }
     }
 
+    public ExplainResult explain(String queryString, String externalId, CollectionStats overrideStats) throws IOException {
+        Query query = queryParser.parse(queryString);
+        List<SegmentSnapshot> snapshots;
+        InvertedIndex memSnapshot;
+        synchronized (writeLock) {
+            snapshots = new ArrayList<>(liveSegmentReaders.size());
+            for (DiskSegmentReader r : liveSegmentReaders) {
+                r.incRef();
+                snapshots.add(new SegmentSnapshot(r, r.liveDocs()));
+            }
+            memSnapshot = memIndex;
+        }
+        try {
+            Document doc = getDocumentById(externalId, snapshots, memSnapshot);
+            if (doc == null) {
+                return new ExplainResult(externalId, queryString, 0.0, false, "none", List.of());
+            }
+            CollectionStats stats = overrideStats != null
+                ? overrideStats
+                : collectTermStatsInternal(query, snapshots, memSnapshot);
+
+            Map<String, Set<String>> fieldTerms = extractFieldTerms(query);
+            List<ExplainResult.TermContribution> contributions = new ArrayList<>();
+            double total = 0.0;
+
+            for (Map.Entry<String, Set<String>> fe : fieldTerms.entrySet()) {
+                String field = fe.getKey();
+                double boost = "title".equals(field) ? 2.0 : 1.0;
+                String fieldVal = "title".equals(field) ? doc.title() : doc.body();
+                List<io.sift.analysis.Token> tokens = analyzer.analyze(fieldVal == null ? "" : fieldVal);
+                int docLen = tokens.size();
+                double avgdl = stats.avgDocLength(field);
+
+                Map<String, Integer> tfMap = new HashMap<>();
+                for (io.sift.analysis.Token tok : tokens) {
+                    tfMap.merge(tok.text(), 1, Integer::sum);
+                }
+
+                for (String term : fe.getValue()) {
+                    int tf = tfMap.getOrDefault(term, 0);
+                    long df = stats.docFreq(field, term);
+                    double idf = scorer.idf(stats.totalDocs(), df);
+                    double score = tf > 0 ? scorer.scoreTerm(tf, docLen, avgdl, idf) * boost : 0.0;
+                    if (tf > 0) {
+                        total += score;
+                        contributions.add(new ExplainResult.TermContribution(
+                            field, term, tf, df, stats.totalDocs(), idf, docLen, avgdl, boost, score
+                        ));
+                    }
+                }
+            }
+
+            List<TermQuery> wandTerms = extractPureDisjunctionTerms(query);
+            String path = (wandTerms != null && !wandTerms.isEmpty() && !snapshots.isEmpty()) ? "block_max_wand" : "exhaustive";
+            return new ExplainResult(externalId, queryString, total, total > 0.0, path, contributions);
+        } finally {
+            for (SegmentSnapshot snap : snapshots) {
+                snap.reader().decRef();
+            }
+        }
+    }
+
     public Manifest manifest() {
         return currentManifest;
     }

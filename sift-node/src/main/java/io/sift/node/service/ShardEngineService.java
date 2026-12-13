@@ -32,12 +32,66 @@ public class ShardEngineService {
     private static final int MAX_DOC_SIZE_BYTES = 1024 * 1024; // 1 MB (FR-ING-1)
     private static final int MAX_BULK_DOCS = 1000;              // 1,000 docs (FR-ING-2)
 
-    private final DiskShardEngine engine;
+    private final Path dataDir;
+    private volatile DiskShardEngine engine;
+    private volatile boolean simulatedDown = false;
+    private final java.util.concurrent.ScheduledExecutorService autoHealScheduler =
+        java.util.concurrent.Executors.newSingleThreadScheduledExecutor();
+    private volatile java.util.concurrent.ScheduledFuture<?> autoHealTask;
 
     public ShardEngineService(@Value("${sift.data-dir:./data/shard-0}") String dataDirStr) throws IOException {
-        Path dataDir = Paths.get(dataDirStr);
+        this.dataDir = Paths.get(dataDirStr);
         log.info("Initializing Sift Shard Engine at data directory: {}", dataDir.toAbsolutePath());
         this.engine = new DiskShardEngine(dataDir, new StandardFileSystem());
+    }
+
+    public boolean isSimulatedDown() {
+        return simulatedDown;
+    }
+
+    public void simulateKill(int autoHealSeconds) {
+        this.simulatedDown = true;
+        if (autoHealTask != null) {
+            autoHealTask.cancel(false);
+        }
+        if (autoHealSeconds > 0) {
+            autoHealTask = autoHealScheduler.schedule(() -> {
+                log.info("Auto-healing simulated node outage after {}s", autoHealSeconds);
+                this.simulatedDown = false;
+            }, autoHealSeconds, java.util.concurrent.TimeUnit.SECONDS);
+        }
+    }
+
+    public synchronized java.util.Map<String, Object> simulateRestart() throws IOException {
+        if (autoHealTask != null) {
+            autoHealTask.cancel(false);
+        }
+        long t0 = System.nanoTime();
+        long prevEpoch = engine.epoch();
+        engine.close();
+        DiskShardEngine reopened = new DiskShardEngine(dataDir, new StandardFileSystem());
+        reopened.updateEpoch(prevEpoch);
+        this.engine = reopened;
+        this.simulatedDown = false;
+        long recoveryMs = (System.nanoTime() - t0) / 1_000_000;
+        return java.util.Map.of(
+            "status", "RESTARTED",
+            "replayedWalRecords", reopened.lastReplayedWalRecords(),
+            "recoveryMs", recoveryMs,
+            "epoch", reopened.epoch()
+        );
+    }
+
+    public Document getDocumentById(String id) throws IOException {
+        return engine.getDocument(id);
+    }
+
+    public io.sift.engine.ExplainResult explain(String query, String docId) throws IOException {
+        return engine.explain(query, docId, null);
+    }
+
+    public DiskShardEngine.QueryProfile lastQueryProfile() {
+        return engine.lastQueryProfile();
     }
 
     public long indexDocument(DocumentDto dto) throws IOException {

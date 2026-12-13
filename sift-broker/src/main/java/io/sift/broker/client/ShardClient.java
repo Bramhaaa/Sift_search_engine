@@ -173,7 +173,7 @@ public class ShardClient {
     public boolean checkHealth(String nodeUrl, Duration timeout) {
         try {
             HttpRequest req = HttpRequest.newBuilder()
-                .uri(URI.create(nodeUrl + "/actuator/health"))
+                .uri(URI.create(nodeUrl + "/api/v1/stats"))
                 .timeout(timeout)
                 .GET()
                 .build();
@@ -182,5 +182,23 @@ public class ShardClient {
         } catch (Exception e) {
             return false;
         }
+    }
+
+    public HttpResponse<String> getJson(String url, Duration timeout) throws IOException, InterruptedException {
+        HttpRequest req = HttpRequest.newBuilder()
+            .uri(URI.create(url))
+            .timeout(timeout)
+            .GET()
+            .build();
+        return httpClient.send(req, HttpResponse.BodyHandlers.ofString());
+    }
+
+    public HttpResponse<String> postEmpty(String url, Duration timeout) throws IOException, InterruptedException {
+        HttpRequest req = HttpRequest.newBuilder()
+            .uri(URI.create(url))
+            .timeout(timeout)
+            .POST(HttpRequest.BodyPublishers.noBody())
+            .build();
+        return httpClient.send(req, HttpResponse.BodyHandlers.ofString());
     }
 }

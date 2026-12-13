@@ -35,13 +35,22 @@ public class SearchApiController {
 
     private final ShardEngineService service;
     private final String requiredBearerToken;
+    private final boolean demoMode;
 
     public SearchApiController(
         ShardEngineService service,
-        @Value("${sift.security.bearer-token:}") String requiredBearerToken
+        @Value("${sift.security.bearer-token:}") String requiredBearerToken,
+        @Value("${sift.demo.mode:false}") boolean demoMode
     ) {
         this.service = service;
         this.requiredBearerToken = requiredBearerToken;
+        this.demoMode = demoMode;
+    }
+
+    private void ensureNodeUp() {
+        if (service.isSimulatedDown()) {
+            throw new IllegalStateException("Node is simulated DOWN (demo chaos mode)");
+        }
     }
 
     // -------------------------------------------------------------
@@ -54,8 +63,29 @@ public class SearchApiController {
         @RequestParam(value = "offset", defaultValue = "0") int offset,
         @RequestParam(value = "limit", defaultValue = "10") int limit
     ) throws IOException {
+        ensureNodeUp();
         SearchResult result = service.search(query, offset, limit);
         return ResponseEntity.ok(result);
+    }
+
+    @GetMapping("/documents/{id}")
+    public ResponseEntity<?> getDocument(@PathVariable("id") String id) throws IOException {
+        ensureNodeUp();
+        var doc = service.getDocumentById(id);
+        if (doc == null) {
+            return ResponseEntity.status(HttpStatus.NOT_FOUND)
+                .body(new ErrorResponse("NOT_FOUND", "Document not found: " + id, UUID.randomUUID().toString()));
+        }
+        return ResponseEntity.ok(Map.of("id", doc.id(), "title", doc.title(), "body", doc.body()));
+    }
+
+    @GetMapping("/explain")
+    public ResponseEntity<io.sift.engine.ExplainResult> explain(
+        @RequestParam("q") String query,
+        @RequestParam("id") String docId
+    ) throws IOException {
+        ensureNodeUp();
+        return ResponseEntity.ok(service.explain(query, docId));
     }
 
     // -------------------------------------------------------------
@@ -139,6 +169,7 @@ public class SearchApiController {
         @PathVariable("shardId") int shardId,
         @RequestBody ShardRpc.TermStatsRequest request
     ) throws IOException {
+        ensureNodeUp();
         ShardRpc.TermStatsResponse response = service.collectStatsInternal(shardId, request);
         return ResponseEntity.ok(response);
     }
@@ -148,6 +179,7 @@ public class SearchApiController {
         @PathVariable("shardId") int shardId,
         @RequestBody ShardRpc.QueryRequest request
     ) throws IOException {
+        ensureNodeUp();
         ShardRpc.QueryResponse response = service.queryInternal(shardId, request);
         return ResponseEntity.ok(response);
     }
@@ -157,8 +189,28 @@ public class SearchApiController {
         @PathVariable("shardId") int shardId,
         @RequestBody ShardRpc.FetchRequest request
     ) throws IOException {
+        ensureNodeUp();
         ShardRpc.FetchResponse response = service.fetchInternal(request);
         return ResponseEntity.ok(response);
+    }
+
+    @PostMapping("/internal/chaos/kill")
+    public ResponseEntity<?> chaosKill(@RequestParam(value = "autoHealSeconds", defaultValue = "90") int autoHealSeconds) {
+        if (!demoMode) {
+            return ResponseEntity.status(HttpStatus.FORBIDDEN)
+                .body(new ErrorResponse("DEMO_MODE_DISABLED", "Chaos endpoints require sift.demo.mode=true", UUID.randomUUID().toString()));
+        }
+        service.simulateKill(Math.min(Math.max(autoHealSeconds, 10), 300));
+        return ResponseEntity.ok(Map.of("status", "KILLED", "autoHealSeconds", autoHealSeconds));
+    }
+
+    @PostMapping("/internal/chaos/restart")
+    public ResponseEntity<?> chaosRestart() throws IOException {
+        if (!demoMode) {
+            return ResponseEntity.status(HttpStatus.FORBIDDEN)
+                .body(new ErrorResponse("DEMO_MODE_DISABLED", "Chaos endpoints require sift.demo.mode=true", UUID.randomUUID().toString()));
+        }
+        return ResponseEntity.ok(service.simulateRestart());
     }
 
     @PostMapping("/internal/shards/{shardId}/replicate")
@@ -230,6 +282,13 @@ public class SearchApiController {
         String reqId = UUID.randomUUID().toString();
         return ResponseEntity.status(HttpStatus.UNAUTHORIZED)
             .body(new ErrorResponse("UNAUTHORIZED", e.getMessage(), reqId));
+    }
+
+    @ExceptionHandler(IllegalStateException.class)
+    public ResponseEntity<ErrorResponse> handleNodeDown(IllegalStateException e, HttpServletRequest request) {
+        String reqId = UUID.randomUUID().toString();
+        return ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE)
+            .body(new ErrorResponse("NODE_UNAVAILABLE", e.getMessage(), reqId));
     }
 
     @ExceptionHandler(Exception.class)
