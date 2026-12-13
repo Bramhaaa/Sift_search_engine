@@ -76,6 +76,9 @@ public final class TermQuery implements Query {
 
         for (Posting posting : postings) {
             int docId = posting.docId();
+            if (index.isDeleted(docId)) {
+                continue;
+            }
             int docLen = index.getDocumentLength(targetField, docId);
             double s = scorer.scoreTerm(posting.termFrequency(), docLen, avgdl, idf) * fieldBoost;
             if (s > 0.0) {

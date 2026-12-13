@@ -34,6 +34,12 @@ public final class WALReader {
         List<WALRecord> validRecords = new ArrayList<>();
         long lastValidFilePointer = 0;
         long fileLength = fs.size(walPath);
+        // Header is 4 (magic) + 4 (len) + 7 ("SiftWAL") + 4 (version) = 19 bytes.
+        // A file shorter than a complete header could never contain an acknowledged record.
+        if (fileLength < 19) {
+            truncateTo(0);
+            return List.of();
+        }
 
         try (IndexInput in = fs.openInput(walPath)) {
             CodecUtil.checkHeader(in, WALWriter.CODEC_WAL, 1, 1);
@@ -107,15 +113,7 @@ public final class WALReader {
     }
 
     private void truncateTo(long validLength) throws IOException {
-        byte[] validBytes = new byte[(int) validLength];
-        try (IndexInput in = fs.openInput(walPath)) {
-            in.readBytes(validBytes, 0, (int) validLength);
-        }
-        fs.delete(walPath);
-        try (var out = fs.createOutput(walPath)) {
-            out.writeBytes(validBytes);
-            out.sync();
-        }
+        fs.truncate(walPath, validLength);
     }
 
     private static void updateCrcLong(CRC32 crc, long val) {

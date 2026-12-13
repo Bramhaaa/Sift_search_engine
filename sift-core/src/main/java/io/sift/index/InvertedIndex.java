@@ -7,8 +7,8 @@ import io.sift.model.Field;
 import io.sift.model.FieldType;
 
 import java.util.ArrayList;
+import java.util.BitSet;
 import java.util.Collections;
-import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -17,7 +17,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 
 /**
  * In-memory inverted index for Sift search engine.
- * Thread-safe for concurrent searches and atomic indexing.
+ * Supports atomic document updates and tombstoned deletes via an internal deleted-doc bitset.
  */
 public final class InvertedIndex {
 
@@ -28,6 +28,7 @@ public final class InvertedIndex {
     private final Map<String, Integer> externalToInternalId = new ConcurrentHashMap<>();
     private final List<String> internalToExternalId = Collections.synchronizedList(new ArrayList<>());
     private final List<Document> storedDocuments = Collections.synchronizedList(new ArrayList<>());
+    private final BitSet deletedDocIds = new BitSet();
 
     // Field-specific inverted indices: fieldName -> term -> List<Posting>
     private final Map<String, Map<String, List<Posting>>> index = new ConcurrentHashMap<>();
@@ -46,10 +47,7 @@ public final class InvertedIndex {
         String extId = doc.id();
         Integer existingDocId = externalToInternalId.get(extId);
         if (existingDocId != null) {
-            // Document update: in R0, we map to a new version or replace
-            // Replacing in-place for R0 in-memory
-            storedDocuments.set(existingDocId, doc);
-            return existingDocId;
+            deletedDocIds.set(existingDocId);
         }
 
         int docId = nextDocId.getAndIncrement();
@@ -86,7 +84,6 @@ public final class InvertedIndex {
                     posting.addPosition(token.position());
                 }
             } else if (field.type() == FieldType.KEYWORD) {
-                // Exact match keyword
                 lengths.set(docId, 1);
                 totalFieldLengths.merge(fieldName, 1L, Long::sum);
 
@@ -99,6 +96,34 @@ public final class InvertedIndex {
         }
 
         return docId;
+    }
+
+    public synchronized boolean deleteByExternalId(String externalId) {
+        Integer existing = externalToInternalId.remove(externalId);
+        if (existing != null) {
+            deletedDocIds.set(existing);
+            return true;
+        }
+        return false;
+    }
+
+    public synchronized boolean isDeleted(int docId) {
+        return deletedDocIds.get(docId);
+    }
+
+    public synchronized List<Document> liveDocuments() {
+        List<Document> result = new ArrayList<>();
+        int count = storedDocuments.size();
+        for (int i = 0; i < count; i++) {
+            if (!deletedDocIds.get(i)) {
+                result.add(storedDocuments.get(i));
+            }
+        }
+        return result;
+    }
+
+    public synchronized int liveDocumentCount() {
+        return nextDocId.get() - deletedDocIds.cardinality();
     }
 
     public int documentCount() {
@@ -142,6 +167,10 @@ public final class InvertedIndex {
             return 0;
         }
         return lengths.get(docId);
+    }
+
+    public long totalFieldLength(String field) {
+        return totalFieldLengths.getOrDefault(field, 0L);
     }
 
     public double getAverageDocumentLength(String field) {

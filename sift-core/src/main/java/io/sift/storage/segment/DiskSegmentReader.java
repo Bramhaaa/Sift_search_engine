@@ -42,15 +42,27 @@ public final class DiskSegmentReader implements Closeable {
 
     // Field -> docId -> docLength
     private final Map<String, int[]> fieldNorms = new HashMap<>();
+    private final Map<String, Long> fieldTotalLengths = new HashMap<>();
 
     // Document offset in .store file
     private final long[] docOffsets;
+
+    // External ID <-> Local docId mappings loaded from .ids
+    private final String[] externalIds;
+    private final Map<String, Integer> externalToLocalId;
+
+    // Current immutable LiveDocs bitmap for this segment
+    private volatile LiveDocs liveDocs;
 
     // Reference counting for snapshot safety (FR-IDX-8)
     private final AtomicInteger refCount = new AtomicInteger(1);
     private volatile boolean closed = false;
 
     public DiskSegmentReader(FileSystem fs, Path segmentDir, String segmentName) throws IOException {
+        this(fs, segmentDir, segmentName, 0L);
+    }
+
+    public DiskSegmentReader(FileSystem fs, Path segmentDir, String segmentName, long delGen) throws IOException {
         this.fs = Objects.requireNonNull(fs);
         this.segmentDir = Objects.requireNonNull(segmentDir);
         this.segmentName = Objects.requireNonNull(segmentName);
@@ -65,12 +77,36 @@ public final class DiskSegmentReader implements Closeable {
         CodecUtil.checkFooter(storeIn);
         this.docOffsets = readDocOffsets(storeIn, metadata.docCount());
 
+        // 2b. Open and verify .ids (O(1) externalId <-> localDocId lookup)
+        this.externalIds = new String[metadata.docCount()];
+        this.externalToLocalId = new HashMap<>(Math.max(16, metadata.docCount() * 2));
+        Path idsPath = segmentDir.resolve(segmentName + ".ids");
+        try (IndexInput idsIn = fs.openInput(idsPath)) {
+            CodecUtil.checkHeader(idsIn, DiskSegmentWriter.CODEC_IDS, 1, 1);
+            CodecUtil.checkFooter(idsIn);
+            idsIn.seek(0);
+            CodecUtil.checkHeader(idsIn, DiskSegmentWriter.CODEC_IDS, 1, 1);
+            int count = idsIn.readInt();
+            for (int i = 0; i < count; i++) {
+                String id = idsIn.readString();
+                externalIds[i] = id;
+                externalToLocalId.put(id, i);
+            }
+        }
+
         // 3. Open and verify .norm
         Path normPath = segmentDir.resolve(segmentName + ".norm");
         this.normIn = fs.openInput(normPath);
         CodecUtil.checkHeader(normIn, DiskSegmentWriter.CODEC_NORM, 1, 1);
         CodecUtil.checkFooter(normIn);
         readNorms(normIn);
+        for (Map.Entry<String, int[]> e : fieldNorms.entrySet()) {
+            long sum = 0L;
+            for (int len : e.getValue()) {
+                sum += len;
+            }
+            fieldTotalLengths.put(e.getKey(), sum);
+        }
 
         // 4. Open and verify .post and .pos
         Path postPath = segmentDir.resolve(segmentName + ".post");
@@ -90,6 +126,34 @@ public final class DiskSegmentReader implements Closeable {
             CodecUtil.checkFooter(dictIn);
             readDictionary(dictIn);
         }
+
+        // 6. Load persistent deletion bitmap if delGen > 0
+        if (delGen > 0) {
+            Path delPath = segmentDir.resolve(LiveDocs.fileName(segmentName, delGen));
+            this.liveDocs = LiveDocs.read(fs, delPath);
+        } else {
+            this.liveDocs = LiveDocs.allLive(metadata.docCount());
+        }
+    }
+
+    public String getExternalId(int docId) {
+        return externalIds[docId];
+    }
+
+    public Integer getLocalDocId(String externalId) {
+        return externalToLocalId.get(externalId);
+    }
+
+    public LiveDocs liveDocs() {
+        return liveDocs;
+    }
+
+    public void setLiveDocs(LiveDocs updated) {
+        this.liveDocs = Objects.requireNonNull(updated);
+    }
+
+    public long totalFieldLength(String field) {
+        return fieldTotalLengths.getOrDefault(field, 0L);
     }
 
     public SegmentMetadata metadata() {
@@ -100,30 +164,45 @@ public final class DiskSegmentReader implements Closeable {
         return metadata.docCount();
     }
 
-    public synchronized Map<Integer, Double> evaluate(io.sift.query.Query query, io.sift.rank.BM25Scorer scorer, Set<String> deletedIds) throws IOException {
+    public synchronized Map<Integer, Double> evaluate(io.sift.query.Query query, io.sift.rank.BM25Scorer scorer, LiveDocs snapshotLiveDocs) throws IOException {
         ensureOpen();
         if (query instanceof io.sift.query.TermQuery tq) {
-            return evaluateTerm(tq, scorer, deletedIds);
+            return evaluateTerm(tq, scorer, snapshotLiveDocs);
         } else if (query instanceof io.sift.query.PhraseQuery pq) {
-            return evaluatePhrase(pq, scorer, deletedIds);
+            return evaluatePhrase(pq, scorer, snapshotLiveDocs);
         } else if (query instanceof io.sift.query.BooleanQuery bq) {
-            return evaluateBoolean(bq, scorer, deletedIds);
+            return evaluateBoolean(bq, scorer, snapshotLiveDocs);
         }
         return Collections.emptyMap();
     }
 
-    private Map<Integer, Double> evaluateTerm(io.sift.query.TermQuery tq, io.sift.rank.BM25Scorer scorer, Set<String> deletedIds) throws IOException {
+    public synchronized Map<Integer, Double> evaluate(io.sift.query.Query query, io.sift.rank.BM25Scorer scorer, Set<String> deletedIds) throws IOException {
+        LiveDocs snap = liveDocs;
+        if (deletedIds != null && !deletedIds.isEmpty()) {
+            java.util.BitSet bits = snap.copyDeletedBits();
+            for (String extId : deletedIds) {
+                Integer local = externalToLocalId.get(extId);
+                if (local != null) {
+                    bits.set(local);
+                }
+            }
+            snap = new LiveDocs(docCount(), bits);
+        }
+        return evaluate(query, scorer, snap);
+    }
+
+    private Map<Integer, Double> evaluateTerm(io.sift.query.TermQuery tq, io.sift.rank.BM25Scorer scorer, LiveDocs snap) throws IOException {
         Map<Integer, Double> scores = new HashMap<>();
         if (tq.field() != null) {
-            scoreTermField(tq.field(), tq.term(), tq.boost(), scorer, deletedIds, scores);
+            scoreTermField(tq.field(), tq.term(), tq.boost(), scorer, snap, scores);
         } else {
-            scoreTermField("title", tq.term(), 2.0 * tq.boost(), scorer, deletedIds, scores);
-            scoreTermField("body", tq.term(), 1.0 * tq.boost(), scorer, deletedIds, scores);
+            scoreTermField("title", tq.term(), 2.0 * tq.boost(), scorer, snap, scores);
+            scoreTermField("body", tq.term(), 1.0 * tq.boost(), scorer, snap, scores);
         }
         return scores;
     }
 
-    private void scoreTermField(String field, String term, double boost, io.sift.rank.BM25Scorer scorer, Set<String> deletedIds, Map<Integer, Double> out) throws IOException {
+    private void scoreTermField(String field, String term, double boost, io.sift.rank.BM25Scorer scorer, LiveDocs snap, Map<Integer, Double> out) throws IOException {
         List<Posting> postings = getPostings(field, term);
         if (postings.isEmpty()) return;
 
@@ -132,10 +211,10 @@ public final class DiskSegmentReader implements Closeable {
         double idf = scorer.idf(totalDocs, df);
         if (idf <= 0.0) return;
 
-        double avgdl = 100.0;
+        double avgdl = totalDocs > 0 ? (double) totalFieldLength(field) / totalDocs : 1.0;
         for (Posting p : postings) {
             int docId = p.docId();
-            if (isDeleted(docId, deletedIds)) continue;
+            if (snap != null && snap.isDeleted(docId)) continue;
 
             int docLen = getDocumentLength(field, docId);
             double s = scorer.scoreTerm(p.termFrequency(), docLen, avgdl, idf) * boost;
@@ -145,18 +224,18 @@ public final class DiskSegmentReader implements Closeable {
         }
     }
 
-    private Map<Integer, Double> evaluatePhrase(io.sift.query.PhraseQuery pq, io.sift.rank.BM25Scorer scorer, Set<String> deletedIds) throws IOException {
+    private Map<Integer, Double> evaluatePhrase(io.sift.query.PhraseQuery pq, io.sift.rank.BM25Scorer scorer, LiveDocs snap) throws IOException {
         Map<Integer, Double> scores = new HashMap<>();
         if (pq.field() != null) {
-            scorePhraseField(pq.field(), pq.terms(), pq.positions(), pq.boost(), scorer, deletedIds, scores);
+            scorePhraseField(pq.field(), pq.terms(), pq.positions(), pq.boost(), scorer, snap, scores);
         } else {
-            scorePhraseField("title", pq.terms(), pq.positions(), 2.0 * pq.boost(), scorer, deletedIds, scores);
-            scorePhraseField("body", pq.terms(), pq.positions(), 1.0 * pq.boost(), scorer, deletedIds, scores);
+            scorePhraseField("title", pq.terms(), pq.positions(), 2.0 * pq.boost(), scorer, snap, scores);
+            scorePhraseField("body", pq.terms(), pq.positions(), 1.0 * pq.boost(), scorer, snap, scores);
         }
         return scores;
     }
 
-    private void scorePhraseField(String field, List<String> terms, List<Integer> positions, double boost, io.sift.rank.BM25Scorer scorer, Set<String> deletedIds, Map<Integer, Double> out) throws IOException {
+    private void scorePhraseField(String field, List<String> terms, List<Integer> positions, double boost, io.sift.rank.BM25Scorer scorer, LiveDocs snap, Map<Integer, Double> out) throws IOException {
         if (terms.isEmpty()) return;
 
         List<List<Posting>> termPostings = new ArrayList<>();
@@ -170,7 +249,7 @@ public final class DiskSegmentReader implements Closeable {
         Set<Integer> candidateDocs = new java.util.HashSet<>();
         Map<Integer, List<Integer>> firstTermPositions = new HashMap<>();
         for (Posting p : termPostings.getFirst()) {
-            if (!isDeleted(p.docId(), deletedIds)) {
+            if (snap == null || snap.isLive(p.docId())) {
                 candidateDocs.add(p.docId());
                 firstTermPositions.put(p.docId(), p.positions());
             }
@@ -188,7 +267,7 @@ public final class DiskSegmentReader implements Closeable {
         }
 
         int totalDocs = docCount();
-        double avgdl = 100.0;
+        double avgdl = totalDocs > 0 ? (double) totalFieldLength(field) / totalDocs : 1.0;
 
         List<Map<Integer, Set<Integer>>> termPosLookups = new ArrayList<>();
         for (List<Posting> postings : termPostings) {
@@ -235,7 +314,7 @@ public final class DiskSegmentReader implements Closeable {
         }
     }
 
-    private Map<Integer, Double> evaluateBoolean(io.sift.query.BooleanQuery bq, io.sift.rank.BM25Scorer scorer, Set<String> deletedIds) throws IOException {
+    private Map<Integer, Double> evaluateBoolean(io.sift.query.BooleanQuery bq, io.sift.rank.BM25Scorer scorer, LiveDocs snap) throws IOException {
         List<io.sift.query.BooleanClause> mustClauses = new ArrayList<>();
         List<io.sift.query.BooleanClause> shouldClauses = new ArrayList<>();
         List<io.sift.query.BooleanClause> mustNotClauses = new ArrayList<>();
@@ -250,7 +329,7 @@ public final class DiskSegmentReader implements Closeable {
 
         Set<Integer> excludedDocs = new java.util.HashSet<>();
         for (io.sift.query.BooleanClause clause : mustNotClauses) {
-            excludedDocs.addAll(evaluate(clause.query(), scorer, deletedIds).keySet());
+            excludedDocs.addAll(evaluate(clause.query(), scorer, snap).keySet());
         }
 
         Map<Integer, Double> resultMap = new HashMap<>();
@@ -258,7 +337,7 @@ public final class DiskSegmentReader implements Closeable {
         if (!mustClauses.isEmpty()) {
             Map<Integer, Double> intersection = null;
             for (io.sift.query.BooleanClause clause : mustClauses) {
-                Map<Integer, Double> clauseRes = evaluate(clause.query(), scorer, deletedIds);
+                Map<Integer, Double> clauseRes = evaluate(clause.query(), scorer, snap);
                 if (intersection == null) {
                     intersection = new HashMap<>(clauseRes);
                 } else {
@@ -275,7 +354,7 @@ public final class DiskSegmentReader implements Closeable {
 
             if (!shouldClauses.isEmpty() && !resultMap.isEmpty()) {
                 for (io.sift.query.BooleanClause clause : shouldClauses) {
-                    Map<Integer, Double> shouldRes = evaluate(clause.query(), scorer, deletedIds);
+                    Map<Integer, Double> shouldRes = evaluate(clause.query(), scorer, snap);
                     for (Map.Entry<Integer, Double> e : shouldRes.entrySet()) {
                         if (resultMap.containsKey(e.getKey())) {
                             resultMap.merge(e.getKey(), e.getValue(), Double::sum);
@@ -285,7 +364,7 @@ public final class DiskSegmentReader implements Closeable {
             }
         } else {
             for (io.sift.query.BooleanClause clause : shouldClauses) {
-                Map<Integer, Double> shouldRes = evaluate(clause.query(), scorer, deletedIds);
+                Map<Integer, Double> shouldRes = evaluate(clause.query(), scorer, snap);
                 for (Map.Entry<Integer, Double> e : shouldRes.entrySet()) {
                     resultMap.merge(e.getKey(), e.getValue(), Double::sum);
                 }
@@ -297,16 +376,6 @@ public final class DiskSegmentReader implements Closeable {
         }
 
         return resultMap;
-    }
-
-    private boolean isDeleted(int docId, Set<String> deletedIds) {
-        if (deletedIds == null || deletedIds.isEmpty()) return false;
-        try {
-            Document d = getDocument(docId);
-            return deletedIds.contains(d.id());
-        } catch (Exception e) {
-            return false;
-        }
     }
 
     public synchronized List<Posting> getPostings(String field, String term) throws IOException {

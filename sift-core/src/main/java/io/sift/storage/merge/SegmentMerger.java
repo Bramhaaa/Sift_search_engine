@@ -5,6 +5,7 @@ import io.sift.model.Document;
 import io.sift.storage.fs.FileSystem;
 import io.sift.storage.segment.DiskSegmentReader;
 import io.sift.storage.segment.DiskSegmentWriter;
+import io.sift.storage.segment.LiveDocs;
 import io.sift.storage.segment.SegmentMetadata;
 
 import java.io.IOException;
@@ -41,8 +42,12 @@ public final class SegmentMerger {
             oldNames.add(reader.metadata().name());
             minSeq = Math.min(minSeq, reader.metadata().minSeqNo());
             maxSeq = Math.max(maxSeq, reader.metadata().maxSeqNo());
+            LiveDocs segLiveDocs = reader.liveDocs();
 
             for (int i = 0; i < reader.docCount(); i++) {
+                if (segLiveDocs.isDeleted(i)) {
+                    continue;
+                }
                 Document doc = reader.getDocument(i);
                 if (deletedIds == null || !deletedIds.contains(doc.id())) {
                     liveDocs.add(doc);
@@ -64,16 +69,27 @@ public final class SegmentMerger {
     }
 
     /**
-     * Deletes on-disk files of merged segments after readers are dereferenced.
+     * Deletes on-disk files of merged segments (including versioned deletion bitmaps) after readers are dereferenced.
      */
     public void deleteMergedSegmentFiles(List<String> segmentNames) {
-        String[] extensions = {".info", ".dict", ".post", ".pos", ".store", ".norm"};
+        String[] extensions = {".info", ".dict", ".post", ".pos", ".store", ".norm", ".ids"};
         for (String name : segmentNames) {
             for (String ext : extensions) {
                 try {
                     fs.delete(shardDir.resolve(name + ext));
                 } catch (Exception ignored) {
                 }
+            }
+            // Delete any versioned deletion bitmap files (<name>_del_*.bits)
+            try {
+                String delPrefix = name + "_del_";
+                for (Path p : fs.listDirectory(shardDir)) {
+                    String fn = p.getFileName().toString();
+                    if (fn.startsWith(delPrefix) && fn.endsWith(".bits")) {
+                        fs.delete(p);
+                    }
+                }
+            } catch (Exception ignored) {
             }
         }
     }

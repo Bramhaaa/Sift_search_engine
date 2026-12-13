@@ -65,8 +65,8 @@ class CrashConsistencyTest {
             }
         }
 
-        // 2. Corrupt the very tail of wal.log by appending 7 incomplete garbage bytes (simulating sudden power loss during a write)
-        Path walPath = shardDir.resolve("wal.log");
+        // 2. Corrupt the very tail of active WAL by appending 7 incomplete garbage bytes (simulating sudden power loss during a write)
+        Path walPath = shardDir.resolve("wal_1.log");
         byte[] tornBytes = new byte[]{0x00, 0x00, 0x05, 0x01, (byte) 0xFE, 0x12, 0x34};
         Files.write(walPath, tornBytes, StandardOpenOption.APPEND);
 

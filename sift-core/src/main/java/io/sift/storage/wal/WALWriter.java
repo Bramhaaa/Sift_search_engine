@@ -33,7 +33,7 @@ public final class WALWriter implements Closeable {
         this.nextSeqNo.set(startSeqNo);
 
         boolean isNew = !fs.exists(walPath) || fs.size(walPath) == 0;
-        this.out = fs.createOutput(walPath);
+        this.out = fs.openAppend(walPath);
         if (isNew) {
             CodecUtil.writeHeader(out, CODEC_WAL, VERSION);
             out.sync();

@@ -4,7 +4,6 @@ import io.sift.analysis.Analyzer;
 import io.sift.analysis.StandardAnalyzer;
 import io.sift.highlight.SnippetGenerator;
 import io.sift.index.InvertedIndex;
-import io.sift.index.Posting;
 import io.sift.model.Document;
 import io.sift.query.BooleanClause;
 import io.sift.query.BooleanQuery;
@@ -21,6 +20,7 @@ import io.sift.storage.merge.SegmentMerger;
 import io.sift.storage.merge.TieredMergePolicy;
 import io.sift.storage.segment.DiskSegmentReader;
 import io.sift.storage.segment.DiskSegmentWriter;
+import io.sift.storage.segment.LiveDocs;
 import io.sift.storage.segment.SegmentMetadata;
 import io.sift.storage.wal.SyncPolicy;
 import io.sift.storage.wal.WALReader;
@@ -31,22 +31,26 @@ import java.io.Closeable;
 import java.io.IOException;
 import java.nio.file.Path;
 import java.util.ArrayList;
-import java.util.Collections;
+import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
-import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 /**
- * Crash-safe, durable single-shard search engine (Milestone R1).
- * Combines Write-Ahead Log, in-memory write buffer, on-disk immutable segments,
- * atomic manifest swaps, and snapshot isolation.
+ * Crash-safe, durable single-shard search engine.
+ * Combines generational Write-Ahead Logs, an in-memory write buffer, immutable on-disk segments,
+ * persistent versioned deletion bitmaps, atomic manifest swaps, and snapshot isolation.
  */
 public final class DiskShardEngine implements Closeable {
+
+    private static final Pattern WAL_GEN_PATTERN = Pattern.compile("^wal_(\\d+)\\.log$");
+    private static final String LOCK_FILE = "write.lock";
 
     private final Path shardDir;
     private final FileSystem fs;
@@ -59,16 +63,16 @@ public final class DiskShardEngine implements Closeable {
     private final TieredMergePolicy mergePolicy;
     private final SegmentMerger segmentMerger;
 
+    private Closeable dirLock;
     private WALWriter walWriter;
+    private long currentWalGen = 1L;
     private Manifest currentManifest;
     private final List<DiskSegmentReader> liveSegmentReaders = new ArrayList<>();
+    private final Set<String> dirtyLiveDocsSegments = new HashSet<>();
 
     // In-memory write buffer for uncommitted documents
-    private final List<Document> writeBuffer = Collections.synchronizedList(new ArrayList<>());
     private InvertedIndex memIndex;
-
-    // Tombstones for deletes
-    private final Set<String> deletedExternalIds = ConcurrentHashMap.newKeySet();
+    private int lastReplayedWalRecords = 0;
 
     private final AtomicLong nextSegmentNum = new AtomicLong(0);
     private final AtomicLong currentEpoch = new AtomicLong(1);
@@ -92,43 +96,137 @@ public final class DiskShardEngine implements Closeable {
         this.memIndex = new InvertedIndex(analyzer);
 
         fs.createDirectories(shardDir);
-        recoverAndOpen();
+        this.dirLock = fs.tryLock(shardDir.resolve(LOCK_FILE));
+        try {
+            recoverAndOpen();
+        } catch (IOException | RuntimeException e) {
+            releaseLockQuietly();
+            throw e;
+        }
     }
 
     private void recoverAndOpen() throws IOException {
-        // 1. Load latest manifest
+        // 1. Load latest valid manifest
         this.currentManifest = manifestManager.loadLatest(shardDir);
 
-        // 2. Open all live segments in manifest
+        // 2. Open all live segments and their persistent deletion bitmaps
         for (SegmentMetadata meta : currentManifest.segments()) {
-            DiskSegmentReader reader = new DiskSegmentReader(fs, shardDir, meta.name());
+            DiskSegmentReader reader = new DiskSegmentReader(fs, shardDir, meta.name(), meta.delGen());
             liveSegmentReaders.add(reader);
             long num = Long.parseLong(meta.name().replace("_", ""));
             nextSegmentNum.updateAndGet(curr -> Math.max(curr, num + 1));
         }
 
-        // 3. Replay WAL records newer than manifest's coveredSeqNo
-        Path walPath = shardDir.resolve("wal.log");
-        WALReader walReader = new WALReader(fs, walPath);
-        List<WALRecord> uncommitted = walReader.readAndRecover(currentManifest.coveredSeqNo());
+        // 3. Delete orphan segment/temp/bitmap files not referenced by the loaded manifest
+        cleanupOrphanFiles();
 
+        // 4. Discover WAL files in generation order and replay records newer than manifest.coveredSeqNo
+        List<Path> walFiles = discoverWalFiles();
         long highestSeqNo = currentManifest.coveredSeqNo();
-        for (WALRecord rec : uncommitted) {
-            highestSeqNo = Math.max(highestSeqNo, rec.sequenceNumber());
-            switch (rec.type()) {
-                case PUT -> {
-                    writeBuffer.add(rec.document());
-                    memIndex.addDocument(rec.document());
+        int replayed = 0;
+
+        for (Path walPath : walFiles) {
+            WALReader walReader = new WALReader(fs, walPath);
+            List<WALRecord> uncommitted = walReader.readAndRecover(currentManifest.coveredSeqNo());
+            for (WALRecord rec : uncommitted) {
+                highestSeqNo = Math.max(highestSeqNo, rec.sequenceNumber());
+                replayed++;
+                switch (rec.type()) {
+                    case PUT -> applyPutInMemory(rec.document());
+                    case DELETE -> applyDeleteInMemory(rec.externalId());
+                    case CHECKPOINT -> {}
                 }
-                case DELETE -> {
-                    deletedExternalIds.add(rec.externalId());
-                }
-                case CHECKPOINT -> {}
+            }
+        }
+        this.lastReplayedWalRecords = replayed;
+
+        // 5. Open newest WAL file for append (never truncating existing records)
+        Path activeWalPath;
+        if (walFiles.isEmpty()) {
+            this.currentWalGen = 1L;
+            activeWalPath = shardDir.resolve("wal_1.log");
+        } else {
+            activeWalPath = walFiles.getLast();
+            long gen = extractWalGen(activeWalPath);
+            this.currentWalGen = gen > 0 ? gen : 1L;
+        }
+        this.walWriter = new WALWriter(fs, activeWalPath, syncPolicy, highestSeqNo + 1);
+    }
+
+    private List<Path> discoverWalFiles() throws IOException {
+        List<Path> files = fs.listDirectory(shardDir);
+        List<Path> wals = new ArrayList<>();
+        for (Path p : files) {
+            String name = p.getFileName().toString();
+            if (name.equals("wal.log") || WAL_GEN_PATTERN.matcher(name).matches()) {
+                wals.add(p);
+            }
+        }
+        wals.sort(Comparator.comparingLong(this::extractWalGen));
+        return wals;
+    }
+
+    private long extractWalGen(Path p) {
+        String name = p.getFileName().toString();
+        if (name.equals("wal.log")) {
+            return 0L;
+        }
+        Matcher m = WAL_GEN_PATTERN.matcher(name);
+        if (m.matches()) {
+            return Long.parseLong(m.group(1));
+        }
+        return -1L;
+    }
+
+    private void cleanupOrphanFiles() throws IOException {
+        Set<String> keep = new HashSet<>();
+        keep.add(LOCK_FILE);
+        String[] segExts = {".info", ".dict", ".post", ".pos", ".store", ".norm", ".ids"};
+        for (SegmentMetadata meta : currentManifest.segments()) {
+            for (String ext : segExts) {
+                keep.add(meta.name() + ext);
+            }
+            if (meta.delGen() > 0) {
+                keep.add(LiveDocs.fileName(meta.name(), meta.delGen()));
             }
         }
 
-        // 4. Initialize WAL writer starting from highestSeqNo + 1
-        this.walWriter = new WALWriter(fs, walPath, syncPolicy, highestSeqNo + 1);
+        for (Path p : fs.listDirectory(shardDir)) {
+            String name = p.getFileName().toString();
+            if (keep.contains(name)) {
+                continue;
+            }
+            if (name.startsWith("manifest_") || name.equals("wal.log") || WAL_GEN_PATTERN.matcher(name).matches()) {
+                continue;
+            }
+            // Any other file (manifest.tmp, unreferenced segment files, superseded .bits) is an orphan
+            try {
+                fs.delete(p);
+            } catch (Exception ignored) {
+            }
+        }
+    }
+
+    private void applyPutInMemory(Document doc) {
+        // Mask any older version of doc.id() in existing on-disk segments so updates never show two versions
+        markDeletedInSegments(doc.id());
+        // Add to memIndex (which atomically tombstones any previous in-buffer version of doc.id())
+        memIndex.addDocument(doc);
+    }
+
+    private void applyDeleteInMemory(String externalId) {
+        markDeletedInSegments(externalId);
+        memIndex.deleteByExternalId(externalId);
+    }
+
+    private void markDeletedInSegments(String externalId) {
+        for (DiskSegmentReader reader : liveSegmentReaders) {
+            Integer localDocId = reader.getLocalDocId(externalId);
+            if (localDocId != null && reader.liveDocs().isLive(localDocId)) {
+                reader.setLiveDocs(reader.liveDocs().withDeleted(localDocId));
+                dirtyLiveDocsSegments.add(reader.metadata().name());
+            }
+        }
     }
 
     public long index(Document doc) throws IOException {
@@ -136,9 +234,7 @@ public final class DiskShardEngine implements Closeable {
         synchronized (writeLock) {
             WALRecord record = WALRecord.put(0L, doc);
             long seqNo = walWriter.append(record);
-            writeBuffer.add(doc);
-            memIndex.addDocument(doc);
-            deletedExternalIds.remove(doc.id());
+            applyPutInMemory(doc);
             return seqNo;
         }
     }
@@ -148,7 +244,7 @@ public final class DiskShardEngine implements Closeable {
         synchronized (writeLock) {
             WALRecord record = WALRecord.delete(0L, externalId);
             long seqNo = walWriter.append(record);
-            deletedExternalIds.add(externalId);
+            applyDeleteInMemory(externalId);
             return seqNo;
         }
     }
@@ -175,21 +271,19 @@ public final class DiskShardEngine implements Closeable {
     public long applyReplicationBatch(long batchEpoch, List<Document> puts, List<String> deletes) throws IOException {
         validateEpoch(batchEpoch);
         synchronized (writeLock) {
-            long lastSeq = walWriter.nextSeqNo();
+            long lastSeq = walWriter.nextSeqNo() - 1;
             if (puts != null) {
                 for (Document doc : puts) {
                     WALRecord record = WALRecord.put(0L, doc);
                     lastSeq = walWriter.append(record);
-                    writeBuffer.add(doc);
-                    memIndex.addDocument(doc);
-                    deletedExternalIds.remove(doc.id());
+                    applyPutInMemory(doc);
                 }
             }
             if (deletes != null) {
                 for (String extId : deletes) {
                     WALRecord record = WALRecord.delete(0L, extId);
                     lastSeq = walWriter.append(record);
-                    deletedExternalIds.add(extId);
+                    applyDeleteInMemory(extId);
                 }
             }
             return lastSeq;
@@ -197,46 +291,108 @@ public final class DiskShardEngine implements Closeable {
     }
 
     /**
-     * Flushes write buffer into a new immutable segment and updates manifest atomically (FR-ING-4, FR-IDX-1).
+     * Flushes the write buffer into a new immutable segment, persists updated deletion bitmaps,
+     * commits the manifest atomically, and rolls/truncates covered WAL files.
      */
     public void refresh() throws IOException {
         synchronized (writeLock) {
-            if (writeBuffer.isEmpty()) {
+            List<Document> toFlush = memIndex.liveDocuments();
+            boolean hasUncommittedSeq = (walWriter.nextSeqNo() - 1) > currentManifest.coveredSeqNo();
+            if (toFlush.isEmpty() && dirtyLiveDocsSegments.isEmpty() && !hasUncommittedSeq) {
                 return;
             }
 
-            List<Document> toFlush = new ArrayList<>(writeBuffer);
             long minSeq = currentManifest.coveredSeqNo() + 1;
-            long maxSeq = walWriter.nextSeqNo() - 1;
+            long maxSeq = Math.max(currentManifest.coveredSeqNo(), walWriter.nextSeqNo() - 1);
 
-            String segName = "_" + nextSegmentNum.getAndIncrement();
-            DiskSegmentWriter writer = new DiskSegmentWriter(fs, shardDir, segName, analyzer);
-            SegmentMetadata newMeta = writer.writeSegment(toFlush, minSeq, maxSeq);
+            // 1. Write new segment if buffer has live documents
+            SegmentMetadata newSegMeta = null;
+            DiskSegmentReader newReader = null;
+            if (!toFlush.isEmpty()) {
+                String segName = "_" + nextSegmentNum.getAndIncrement();
+                DiskSegmentWriter writer = new DiskSegmentWriter(fs, shardDir, segName, analyzer);
+                newSegMeta = writer.writeSegment(toFlush, minSeq, maxSeq);
+                newReader = new DiskSegmentReader(fs, shardDir, segName, 0L);
+            }
 
-            // Open reader for the newly created segment
-            DiskSegmentReader newReader = new DiskSegmentReader(fs, shardDir, segName);
+            // 2. Persist updated deletion bitmaps for dirty existing segments
+            Map<String, SegmentMetadata> metaByName = new HashMap<>();
+            for (SegmentMetadata m : currentManifest.segments()) {
+                metaByName.put(m.name(), m);
+            }
 
-            List<SegmentMetadata> updatedSegList = new ArrayList<>(currentManifest.segments());
-            updatedSegList.add(newMeta);
+            List<SegmentMetadata> updatedSegList = new ArrayList<>();
+            List<Path> obsoleteDelFiles = new ArrayList<>();
+            for (DiskSegmentReader reader : liveSegmentReaders) {
+                String segName = reader.metadata().name();
+                SegmentMetadata prevMeta = metaByName.get(segName);
+                if (dirtyLiveDocsSegments.contains(segName)) {
+                    long nextDelGen = prevMeta.delGen() + 1;
+                    Path delPath = shardDir.resolve(LiveDocs.fileName(segName, nextDelGen));
+                    LiveDocs.write(fs, delPath, reader.liveDocs());
+                    if (prevMeta.delGen() > 0) {
+                        obsoleteDelFiles.add(shardDir.resolve(LiveDocs.fileName(segName, prevMeta.delGen())));
+                    }
+                    updatedSegList.add(prevMeta.withDeletions(reader.liveDocs().deletedCount(), nextDelGen));
+                } else {
+                    updatedSegList.add(prevMeta);
+                }
+            }
+            if (newSegMeta != null) {
+                updatedSegList.add(newSegMeta);
+            }
 
+            // 3. Commit atomic manifest swap
             Manifest newManifest = new Manifest(
                 currentManifest.generation() + 1,
                 maxSeq,
                 updatedSegList
             );
-
-            // Commit atomic manifest swap
             manifestManager.commit(shardDir, newManifest);
 
+            // 4. Advance in-memory state
             this.currentManifest = newManifest;
-            this.liveSegmentReaders.add(newReader);
+            if (newReader != null) {
+                this.liveSegmentReaders.add(newReader);
+            }
+            this.dirtyLiveDocsSegments.clear();
+            this.memIndex = new InvertedIndex(analyzer);
 
-            // Clear write buffer and reset in-memory index
-            writeBuffer.clear();
-            memIndex = new InvertedIndex(analyzer);
+            // 5. Delete superseded deletion bitmap files
+            for (Path oldDel : obsoleteDelFiles) {
+                try {
+                    fs.delete(oldDel);
+                } catch (Exception ignored) {
+                }
+            }
 
-            // Trigger background merge check
+            // 6. Roll WAL to a new generation and delete fully covered WAL files
+            rollAndTruncateWal(maxSeq + 1);
+
+            // 7. Trigger merge check
             maybeMerge();
+        }
+    }
+
+    private void rollAndTruncateWal(long nextSeqNo) throws IOException {
+        List<Path> oldWals = discoverWalFiles();
+        long nextGen = currentWalGen + 1;
+        Path nextWalPath = shardDir.resolve("wal_" + nextGen + ".log");
+        WALWriter newWriter = new WALWriter(fs, nextWalPath, syncPolicy, nextSeqNo);
+        WALWriter prevWriter = this.walWriter;
+        this.walWriter = newWriter;
+        this.currentWalGen = nextGen;
+        try {
+            prevWriter.close();
+        } catch (Exception ignored) {
+        }
+        for (Path oldWal : oldWals) {
+            if (!oldWal.equals(nextWalPath)) {
+                try {
+                    fs.delete(oldWal);
+                } catch (Exception ignored) {
+                }
+            }
         }
     }
 
@@ -282,7 +438,7 @@ public final class DiskShardEngine implements Closeable {
         }
 
         String mergedSegName = "_" + nextSegmentNum.getAndIncrement();
-        SegmentMerger.MergeResult result = segmentMerger.merge(readersToMerge, mergedSegName, deletedExternalIds);
+        SegmentMerger.MergeResult result = segmentMerger.merge(readersToMerge, mergedSegName, null);
 
         // Build updated manifest
         List<SegmentMetadata> newSegList = new ArrayList<>();
@@ -291,7 +447,9 @@ public final class DiskShardEngine implements Closeable {
                 newSegList.add(meta);
             }
         }
-        newSegList.add(result.newMetadata());
+        if (result.newMetadata().docCount() > 0) {
+            newSegList.add(result.newMetadata());
+        }
 
         Manifest newManifest = new Manifest(
             currentManifest.generation() + 1,
@@ -304,13 +462,40 @@ public final class DiskShardEngine implements Closeable {
         // Update liveSegmentReaders
         this.currentManifest = newManifest;
         this.liveSegmentReaders.removeAll(readersToMerge);
-        this.liveSegmentReaders.add(result.newReader());
+        if (result.newMetadata().docCount() > 0) {
+            this.liveSegmentReaders.add(result.newReader());
+        } else {
+            result.newReader().decRef();
+            segmentMerger.deleteMergedSegmentFiles(List.of(mergedSegName));
+        }
 
-        // Dereference old readers and schedule file deletion
+        // Dereference old readers and delete old files
         for (DiskSegmentReader r : readersToMerge) {
             r.decRef();
         }
         segmentMerger.deleteMergedSegmentFiles(result.mergedSegmentNames());
+    }
+
+    private record SegmentSnapshot(DiskSegmentReader reader, LiveDocs liveDocs) {}
+
+    public Document getDocument(String externalId) throws IOException {
+        List<SegmentSnapshot> snapshots;
+        InvertedIndex memSnapshot;
+        synchronized (writeLock) {
+            snapshots = new ArrayList<>(liveSegmentReaders.size());
+            for (DiskSegmentReader r : liveSegmentReaders) {
+                r.incRef();
+                snapshots.add(new SegmentSnapshot(r, r.liveDocs()));
+            }
+            memSnapshot = memIndex;
+        }
+        try {
+            return getDocumentById(externalId, snapshots, memSnapshot);
+        } finally {
+            for (SegmentSnapshot snap : snapshots) {
+                snap.reader().decRef();
+            }
+        }
     }
 
     public SearchResult search(String queryString, int offset, int limit) throws IOException {
@@ -323,13 +508,14 @@ public final class DiskShardEngine implements Closeable {
         int targetK = offset + limit;
         TopKCollector collector = new TopKCollector(targetK);
 
-        // Snapshot of current readers + memIndex
-        List<DiskSegmentReader> readersSnapshot;
+        // Snapshot of current readers + their immutable LiveDocs + memIndex
+        List<SegmentSnapshot> snapshots;
         InvertedIndex memSnapshot;
         synchronized (writeLock) {
-            readersSnapshot = new ArrayList<>(liveSegmentReaders);
-            for (DiskSegmentReader r : readersSnapshot) {
+            snapshots = new ArrayList<>(liveSegmentReaders.size());
+            for (DiskSegmentReader r : liveSegmentReaders) {
                 r.incRef();
+                snapshots.add(new SegmentSnapshot(r, r.liveDocs()));
             }
             memSnapshot = memIndex;
         }
@@ -338,18 +524,21 @@ public final class DiskShardEngine implements Closeable {
             // 1. Search in-memory write buffer
             Map<Integer, Double> memScores = query.evaluate(memSnapshot, scorer);
             for (Map.Entry<Integer, Double> entry : memScores.entrySet()) {
-                String extId = memSnapshot.getExternalId(entry.getKey());
-                if (extId != null && !deletedExternalIds.contains(extId)) {
-                    collector.collect(-1, extId, entry.getValue());
+                int localId = entry.getKey();
+                if (!memSnapshot.isDeleted(localId)) {
+                    String extId = memSnapshot.getExternalId(localId);
+                    if (extId != null) {
+                        collector.collect(-1, extId, entry.getValue());
+                    }
                 }
             }
 
-            // 2. Search on-disk segments
-            for (DiskSegmentReader reader : readersSnapshot) {
-                Map<Integer, Double> segScores = reader.evaluate(query, scorer, deletedExternalIds);
+            // 2. Search on-disk segments using immutable snapshot LiveDocs
+            for (SegmentSnapshot snap : snapshots) {
+                Map<Integer, Double> segScores = snap.reader().evaluate(query, scorer, snap.liveDocs());
                 for (Map.Entry<Integer, Double> entry : segScores.entrySet()) {
-                    Document doc = reader.getDocument(entry.getKey());
-                    collector.collect(entry.getKey(), doc.id(), entry.getValue());
+                    String extId = snap.reader().getExternalId(entry.getKey());
+                    collector.collect(entry.getKey(), extId, entry.getValue());
                 }
             }
 
@@ -362,7 +551,7 @@ public final class DiskShardEngine implements Closeable {
 
             for (int i = start; i < end; i++) {
                 TopKCollector.ScoredDoc sd = topDocs.get(i);
-                Document doc = getDocumentById(sd.externalId(), readersSnapshot, memSnapshot);
+                Document doc = getDocumentById(sd.externalId(), snapshots, memSnapshot);
                 String title = doc != null ? doc.title() : "";
                 String body = doc != null ? doc.body() : "";
                 String snippet = snippetGenerator.generateSnippet(body.isEmpty() ? title : body, queryTerms);
@@ -372,23 +561,21 @@ public final class DiskShardEngine implements Closeable {
             long tookMs = (System.nanoTime() - startTime) / 1_000_000;
             return new SearchResult(hits, collector.totalHits(), true, tookMs, offset, limit);
         } finally {
-            for (DiskSegmentReader r : readersSnapshot) {
-                r.decRef();
+            for (SegmentSnapshot snap : snapshots) {
+                snap.reader().decRef();
             }
         }
     }
 
-    private Document getDocumentById(String extId, List<DiskSegmentReader> readers, InvertedIndex mem) throws IOException {
+    private Document getDocumentById(String extId, List<SegmentSnapshot> snapshots, InvertedIndex mem) throws IOException {
         Integer memDocId = mem.getInternalId(extId);
-        if (memDocId != null) {
+        if (memDocId != null && !mem.isDeleted(memDocId)) {
             return mem.getDocument(memDocId);
         }
-        for (DiskSegmentReader reader : readers) {
-            for (int i = 0; i < reader.docCount(); i++) {
-                Document d = reader.getDocument(i);
-                if (d.id().equals(extId)) {
-                    return d;
-                }
+        for (SegmentSnapshot snap : snapshots) {
+            Integer localId = snap.reader().getLocalDocId(extId);
+            if (localId != null && snap.liveDocs().isLive(localId)) {
+                return snap.reader().getDocument(localId);
             }
         }
         return null;
@@ -418,12 +605,32 @@ public final class DiskShardEngine implements Closeable {
         return currentManifest;
     }
 
+    public int lastReplayedWalRecords() {
+        return lastReplayedWalRecords;
+    }
+
+    private void releaseLockQuietly() {
+        if (dirLock != null) {
+            try {
+                dirLock.close();
+            } catch (Exception ignored) {
+            }
+            dirLock = null;
+        }
+    }
+
     @Override
     public synchronized void close() throws IOException {
-        walWriter.close();
-        for (DiskSegmentReader reader : liveSegmentReaders) {
-            reader.close();
+        try {
+            if (walWriter != null) {
+                walWriter.close();
+            }
+            for (DiskSegmentReader reader : liveSegmentReaders) {
+                reader.decRef();
+            }
+            liveSegmentReaders.clear();
+        } finally {
+            releaseLockQuietly();
         }
-        liveSegmentReaders.clear();
     }
 }

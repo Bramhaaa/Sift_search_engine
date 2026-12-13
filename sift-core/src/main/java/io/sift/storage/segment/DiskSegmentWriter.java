@@ -33,6 +33,7 @@ public final class DiskSegmentWriter {
     public static final String CODEC_POS = "SiftPositions";
     public static final String CODEC_STORE = "SiftStoredFields";
     public static final String CODEC_NORM = "SiftNorms";
+    public static final String CODEC_IDS = "SiftDocIds";
     public static final int VERSION = 1;
 
     private final FileSystem fs;
@@ -92,8 +93,9 @@ public final class DiskSegmentWriter {
             }
         }
 
-        // 2. Write .store (Stored Fields)
+        // 2. Write .store (Stored Fields) and .ids (External ID map)
         writeStoredFields(documents);
+        writeDocIds(documents);
 
         // 3. Write .norm (Field Norms)
         writeNorms(fieldNorms, docCount);
@@ -153,6 +155,19 @@ public final class DiskSegmentWriter {
                 out.writeLong(offset);
             }
 
+            CodecUtil.writeFooter(out);
+            out.sync();
+        }
+    }
+
+    private void writeDocIds(List<Document> documents) throws IOException {
+        Path path = segmentDir.resolve(segmentName + ".ids");
+        try (IndexOutput out = fs.createOutput(path)) {
+            CodecUtil.writeHeader(out, CODEC_IDS, VERSION);
+            out.writeInt(documents.size());
+            for (Document doc : documents) {
+                out.writeString(doc.id());
+            }
             CodecUtil.writeFooter(out);
             out.sync();
         }

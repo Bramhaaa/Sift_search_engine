@@ -21,7 +21,7 @@ import java.util.regex.Pattern;
 public final class ManifestManager {
 
     public static final String CODEC_MANIFEST = "SiftManifest";
-    public static final int VERSION = 1;
+    public static final int VERSION = 2;
     private static final Pattern MANIFEST_PATTERN = Pattern.compile("^manifest_(\\d+)$");
 
     private final FileSystem fs;
@@ -90,6 +90,7 @@ public final class ManifestManager {
                 out.writeLong(seg.minSeqNo());
                 out.writeLong(seg.maxSeqNo());
                 out.writeLong(seg.creationTime());
+                out.writeLong(seg.delGen());
             }
 
             CodecUtil.writeFooter(out);
@@ -109,11 +110,11 @@ public final class ManifestManager {
 
     private Manifest readManifest(Path path) throws IOException {
         try (IndexInput in = fs.openInput(path)) {
-            CodecUtil.checkHeader(in, CODEC_MANIFEST, 1, 1);
+            CodecUtil.checkHeader(in, CODEC_MANIFEST, VERSION, VERSION);
             CodecUtil.checkFooter(in);
 
             in.seek(0);
-            CodecUtil.checkHeader(in, CODEC_MANIFEST, 1, 1);
+            CodecUtil.checkHeader(in, CODEC_MANIFEST, VERSION, VERSION);
             long gen = in.readLong();
             long coveredSeqNo = in.readLong();
             int segCount = in.readInt();
@@ -126,7 +127,8 @@ public final class ManifestManager {
                 long minSeqNo = in.readLong();
                 long maxSeqNo = in.readLong();
                 long creationTime = in.readLong();
-                segments.add(new SegmentMetadata(name, docCount, deletedCount, minSeqNo, maxSeqNo, creationTime));
+                long delGen = in.readLong();
+                segments.add(new SegmentMetadata(name, docCount, deletedCount, minSeqNo, maxSeqNo, creationTime, delGen));
             }
 
             return new Manifest(gen, coveredSeqNo, segments);

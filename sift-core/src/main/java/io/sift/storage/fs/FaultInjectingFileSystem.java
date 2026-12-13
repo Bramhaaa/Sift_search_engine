@@ -1,5 +1,6 @@
 package io.sift.storage.fs;
 
+import java.io.Closeable;
 import java.io.IOException;
 import java.nio.file.Path;
 import java.util.ArrayList;
@@ -13,16 +14,18 @@ import java.util.concurrent.atomic.AtomicInteger;
 /**
  * Fault-injecting file system decorator for crash and durability testing (Section 11.3).
  * Supports:
- * - Failing after N operations (write, sync, rename, delete)
- * - Simulating sudden power loss with loss of unsynced data
+ * - Failing at exact operation N (create, write, sync, truncate, rename, delete, syncDir)
+ * - Simulating sudden power loss: truncating files to their last fsynced length
  * - Injected bit-flips for checksum corruption detection
  */
 public final class FaultInjectingFileSystem implements FileSystem {
 
     public enum OperationType {
         CREATE_OUTPUT,
+        OPEN_APPEND,
         WRITE,
         SYNC,
+        TRUNCATE,
         DELETE,
         ATOMIC_RENAME,
         SYNC_DIRECTORY
@@ -32,6 +35,7 @@ public final class FaultInjectingFileSystem implements FileSystem {
     private final AtomicInteger operationCount = new AtomicInteger(0);
     private volatile int failAtOp = -1;
     private volatile boolean crashTriggered = false;
+    private volatile OperationType lastCrashOpType = null;
 
     // Track synced positions per file path to simulate unsynced data loss on crash
     private final Map<Path, Long> syncedLengths = Collections.synchronizedMap(new HashMap<>());
@@ -45,16 +49,54 @@ public final class FaultInjectingFileSystem implements FileSystem {
         this.failAtOp = opNumber;
         this.operationCount.set(0);
         this.crashTriggered = false;
+        this.lastCrashOpType = null;
     }
 
     public void resetFaults() {
         this.failAtOp = -1;
         this.operationCount.set(0);
         this.crashTriggered = false;
+        this.lastCrashOpType = null;
     }
 
     public int getOperationCount() {
         return operationCount.get();
+    }
+
+    public boolean isCrashTriggered() {
+        return crashTriggered;
+    }
+
+    public OperationType getLastCrashOpType() {
+        return lastCrashOpType;
+    }
+
+    /**
+     * Simulates power loss after a crash by closing all open outputs without syncing
+     * and truncating any file with unsynced trailing bytes back to its last synced length.
+     */
+    public void simulatePowerLossAndReset() throws IOException {
+        List<FaultyIndexOutput> toClose;
+        synchronized (openOutputs) {
+            toClose = new ArrayList<>(openOutputs);
+            openOutputs.clear();
+        }
+        for (FaultyIndexOutput out : toClose) {
+            try {
+                out.closeRaw();
+            } catch (Exception ignored) {
+            }
+        }
+        synchronized (syncedLengths) {
+            for (Map.Entry<Path, Long> entry : syncedLengths.entrySet()) {
+                Path p = entry.getKey();
+                long syncedLen = entry.getValue();
+                if (delegate.exists(p) && delegate.size(p) > syncedLen) {
+                    delegate.truncate(p, syncedLen);
+                }
+            }
+        }
+        resetFaults();
     }
 
     private void recordOp(OperationType type) throws IOException {
@@ -64,6 +106,7 @@ public final class FaultInjectingFileSystem implements FileSystem {
         int count = operationCount.incrementAndGet();
         if (failAtOp > 0 && count >= failAtOp) {
             crashTriggered = true;
+            lastCrashOpType = type;
             throw new IOException("Simulated crash at operation #" + count + " (" + type + ")");
         }
     }
@@ -75,6 +118,17 @@ public final class FaultInjectingFileSystem implements FileSystem {
         FaultyIndexOutput faultyOut = new FaultyIndexOutput(path, out);
         openOutputs.add(faultyOut);
         syncedLengths.put(path, 0L);
+        return faultyOut;
+    }
+
+    @Override
+    public IndexOutput openAppend(Path path) throws IOException {
+        recordOp(OperationType.OPEN_APPEND);
+        long existingSize = delegate.exists(path) ? delegate.size(path) : 0L;
+        IndexOutput out = delegate.openAppend(path);
+        FaultyIndexOutput faultyOut = new FaultyIndexOutput(path, out);
+        openOutputs.add(faultyOut);
+        syncedLengths.putIfAbsent(path, existingSize);
         return faultyOut;
     }
 
@@ -91,6 +145,13 @@ public final class FaultInjectingFileSystem implements FileSystem {
     }
 
     @Override
+    public void truncate(Path path, long size) throws IOException {
+        recordOp(OperationType.TRUNCATE);
+        delegate.truncate(path, size);
+        syncedLengths.put(path, size);
+    }
+
+    @Override
     public void atomicRename(Path source, Path target) throws IOException {
         recordOp(OperationType.ATOMIC_RENAME);
         delegate.atomicRename(source, target);
@@ -104,6 +165,11 @@ public final class FaultInjectingFileSystem implements FileSystem {
     public void syncDirectory(Path dir) throws IOException {
         recordOp(OperationType.SYNC_DIRECTORY);
         delegate.syncDirectory(dir);
+    }
+
+    @Override
+    public Closeable tryLock(Path lockPath) throws IOException {
+        return delegate.tryLock(lockPath);
     }
 
     @Override
@@ -177,6 +243,10 @@ public final class FaultInjectingFileSystem implements FileSystem {
         @Override
         public long getChecksum() {
             return delegateOutput.getChecksum();
+        }
+
+        void closeRaw() throws IOException {
+            delegateOutput.close();
         }
 
         @Override

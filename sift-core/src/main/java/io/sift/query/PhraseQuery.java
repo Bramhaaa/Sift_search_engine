@@ -103,8 +103,10 @@ public final class PhraseQuery implements Query {
         Set<Integer> candidateDocs = new HashSet<>();
         Map<Integer, List<Integer>> firstTermDocPositions = new HashMap<>();
         for (Posting p : termPostings.getFirst()) {
-            candidateDocs.add(p.docId());
-            firstTermDocPositions.put(p.docId(), p.positions());
+            if (!index.isDeleted(p.docId())) {
+                candidateDocs.add(p.docId());
+                firstTermDocPositions.put(p.docId(), p.positions());
+            }
         }
 
         for (int i = 1; i < termPostings.size(); i++) {
